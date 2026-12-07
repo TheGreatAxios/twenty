@@ -1,0 +1,33 @@
+[package]
+name = "twenty-core"
+version = "0.1.0"
+description = "Pure, runtime-agnostic core protocol, plugins, and HTTP router for twenty"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
+base64 = "0.22"
+getrandom = { version = "0.2", features = ["js"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+send_wrapper = { version = "0.6", features = ["futures"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,57 @@
+#![forbid(unsafe_code)]
+
+//! Pure, runtime-agnostic core protocol, plugins, and HTTP router for `twenty`.
+
+pub mod blob_domain;
+mod blob_json;
+pub mod blob_meta;
+pub mod builtin;
+pub mod crypto;
+pub mod dns;
+pub mod http;
+pub mod plugins;
+pub mod security_headers;
+pub mod service;
+pub mod traits;
+pub mod types;
+pub mod validate;
+
+pub use blob_domain::BlobDomainStore;
+pub use blob_meta::BlobMetaStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use builtin::SystemClock;
+pub use builtin::{
+    BearerAuth, FixedClock, InMemoryBlobStore, InMemoryDomainStore, InMemoryKvStore,
+    InMemoryMemberStore, InMemoryMetaStore, StaticDomainVerifier, SESSION_COOKIE_NAME,
+};
+pub use crypto::{
+    constant_time_secret_eq, generate_capability_token, generate_domain_challenge_token,
+    sha256_hex, sign_slug, verify_signed_query,
+};
+pub use dns::{parse_doh_txt_match, DEFAULT_DOH_ENDPOINT, DOH_MAX_RESPONSE_BYTES};
+pub use http::{
+    build_router, extract_normalized_host, normalize_host, DynMagicLinkHandler, HttpOptions,
+    MagicLinkHandler,
+};
+pub use plugins::{AppsPlugin, DbPlugin, FsPlugin, IdPlugin, InvitesPlugin, SelfWritePlugin};
+pub use security_headers::{
+    append_csp_directive_tokens, validate_csp_origin, SecurityHeadersPlugin, GRANTED_CSP,
+    STRICT_CSP,
+};
+pub use service::Twenty;
+pub use traits::{
+    Auth, BlobStore, Clock, DomainStore, DomainVerifier, DynAuth, DynBlobStore, DynClock,
+    DynDomainStore, DynDomainVerifier, DynKvStore, DynMemberStore, DynMetaStore, DynPlugin,
+    KvStore, Mailer, MemberStore, MetaStore, Plugin,
+};
+pub use types::{
+    Artifact, CallerKind, DomainBinding, DomainStatus, Error, KvWriteOutcome, MemberRecord,
+    PluginCall, PluginContext, Principal, PublishAsset, PublishRequest, PublishResponse,
+    ServeResponse, ServiceConfig, SignedQuery, Visibility, DEFAULT_MAX_UPLOAD_BYTES,
+};
+pub use validate::{
+    grant_allows, validate_asset_path, validate_base_domain, validate_blob_key,
+    validate_content_type, validate_domain, validate_grant_policy, validate_slug, AssetPath,
+    BlobKey, Domain, Email, SecretString, Slug, MAX_DOMAIN_LABEL_LEN, MAX_DOMAIN_LEN, MAX_SLUG_LEN,
+    MIN_DOMAIN_LEN, MIN_SLUG_LEN,
+};
