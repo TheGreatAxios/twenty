@@ -24,7 +24,7 @@ description: Store, query, and protect per-app JSON records with window.twenty.d
 [{ "key": "work.ship-docs", "value": { "title": "Ship docs", "done": false } }]
 ```
 
-- Slug-isolated storage: local servers use SQLite and Cloudflare deployments use Durable Objects.
+- Slug-isolated storage: local `twenty dev`, self-hosted `workerd`, and Cloudflare Workers all store records in `ArtifactDO` Durable Objects.
 - Five collection modes: `read_write`, `public_read`, `append_only`, `public_append`, and `token_owned`.
 - Capability tokens: `token_owned` mints an unguessable `write_token` per key and unlocks linked child reads.
 - Built-in limits: enforce per-value `max_mb` (default `5`, max `1024`) and per-slug `max_rows`.

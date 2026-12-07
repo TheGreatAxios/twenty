@@ -17,19 +17,19 @@ Install the `twenty` CLI from the [Installation guide](/docs) before you begin.
 
 ##### Start the server
 
-Run `twenty serve` in an empty directory and keep this terminal open:
+Run `twenty dev` to start a local `workerd` server with persisted R2 and `ArtifactDO` storage, and keep this terminal open:
 
 :::terminal
 
 ```bash
-twenty serve \
-  --data-dir ./.twenty-data \
+twenty dev \
+  --persist-to ./.twenty-data \
   --token dev-token \
   --signing-secret dev-signing-secret
 ```
 
 ```txt
-twenty server listening on http://127.0.0.1:8787
+Starting local workerd via wrangler dev on http://127.0.0.1:8787
 ```
 
 :::

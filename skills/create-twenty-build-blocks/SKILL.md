@@ -101,7 +101,7 @@ twenty push ./my-app \
   --grant 'security-headers={"origins":["https://my-blocks.example.com","https://theme-desert.example.com"]}'
 ```
 
-For local development against `twenty serve`, allow `http://my-blocks.localhost:8787`.
+For local development against `twenty dev`, allow `http://my-blocks.localhost:8787`.
 
 ## 5. Import blocks and themes into an app
 

@@ -36,7 +36,7 @@ export default defineConfig({
         text: 'CLI',
         items: [
           { text: 'twenty push', link: '/docs/cli/push' },
-          { text: 'twenty serve', link: '/docs/cli/serve' },
+          { text: 'twenty dev', link: '/docs/cli/dev' },
           { text: 'twenty domain', link: '/docs/cli/domain' },
         ],
       },

@@ -1,11 +1,11 @@
 ---
 name: setup-twenty
-description: Install twenty, run a local server, and deploy twenty to Cloudflare Workers, self-hosted workerd, or Docker with webhook magic-link mail.
+description: Install twenty, run a local workerd server via twenty dev, and deploy twenty to Cloudflare Workers or self-hosted workerd Docker with webhook magic-link mail.
 ---
 
 # Setup twenty
 
-Use this skill to install `twenty`, run a local instance, or deploy `twenty` to Cloudflare Workers, self-hosted `workerd`, or Docker.
+Use this skill to install `twenty`, run a local `workerd` instance with `twenty dev`, or deploy `twenty` to Cloudflare Workers or self-hosted `workerd` Docker. Every environment runs the same `crates/twenty-worker` bundle over R2 (`ARTIFACTS`) and `ArtifactDO` Durable Objects.
 
 ## 1. Install the CLI
 
@@ -15,45 +15,36 @@ Install the `twenty` binary with Cargo:
 cargo install twenty-cli
 ```
 
-Or build and run the standalone server image from `deploy/docker`:
-
-```bash
-docker compose -f deploy/docker/docker-compose.yml up --build
-```
-
 Verify the installation with `twenty --help`.
 
-## 2. Run locally
+## 2. Run locally with `twenty dev`
 
-Start a local server with SQLite metadata and local blob storage:
+Start a local `workerd` server via `wrangler dev` with persisted R2 and `ArtifactDO` storage:
 
 ```bash
-twenty serve \
-  --data-dir ./.twenty-data \
+twenty dev \
+  --persist-to ./.twenty-data \
   --token dev-token \
   --signing-secret dev-signing-secret
 ```
 
-Default flags bind `127.0.0.1:8787`, use `localhost` as `--base-domain`, and serve `http://127.0.0.1:8787` as `--base-url`.
+By default, `twenty dev` binds `http://127.0.0.1:8787`, reads `deploy/cloudflare/wrangler.toml`, and persists R2 blobs and `ArtifactDO` state under `./.twenty-data`.
 
-Key environment variables and flags for `twenty serve`:
+Key flags and environment variables for `twenty dev`:
 
-- `TWENTY_ADDR` / `--addr`: HTTP bind address (default `127.0.0.1:8787`).
-- `TWENTY_BASE_DOMAIN` / `--base-domain`: Wildcard routing domain (default `localhost`).
-- `TWENTY_BASE_URL` / `--base-url`: Public base URL for magic-link verification URLs.
-- `TWENTY_DATA_DIR` / `--data-dir`: Directory for SQLite and local blobs (default `./.twenty-data`).
-- `TWENTY_STORAGE` / `--storage`: `local` (default) or `s3` (requires `TWENTY_S3_ENDPOINT`, `TWENTY_S3_BUCKET`, `TWENTY_S3_ACCESS_KEY_ID`, `TWENTY_S3_SECRET_ACCESS_KEY`).
-- `TWENTY_DB` / `--db`: `sqlite` (default) or `zero-db`.
-- `TWENTY_TOKEN` / `--token`: Bearer publish token (or pass `--dev-token` in local development).
-- `TWENTY_SIGNING_SECRET` / `--signing-secret`: Required HMAC secret for signed links and session cookies.
-- `TWENTY_ADMINS` / `--admin`: Comma-separated or repeatable admin email addresses for the `invites` plugin.
+- `--port` / `TWENTY_PORT`: Local HTTP port (default `8787`).
+- `--config` / `TWENTY_WRANGLER_CONFIG`: Path to the Wrangler config file (default `deploy/cloudflare/wrangler.toml`).
+- `--persist-to` / `TWENTY_PERSIST_TO`: Local directory for emulated R2 blobs and `ArtifactDO` state (default `./.twenty-data`).
+- `--token` / `TWENTY_TOKEN`: Bearer publish token.
+- `--signing-secret` / `TWENTY_SIGNING_SECRET`: HMAC signing secret for signed links and session cookies.
+- `--admin` / `TWENTY_ADMINS`: Comma-separated or repeatable admin email addresses for the `invites` plugin.
 
 ## 3. Deploy to Cloudflare Workers
 
 The Cloudflare Worker template lives in `deploy/cloudflare/wrangler.toml`. It builds `crates/twenty-worker` with `worker-build --release` and binds:
 
 - R2 bucket `twenty-artifacts` to `ARTIFACTS`.
-- SQLite-backed Durable Object class `ArtifactDO` to `ARTIFACT_DO`.
+- Durable Object class `ArtifactDO` to `ARTIFACT_DO`.
 
 Deployment steps:
 
@@ -79,11 +70,9 @@ wrangler deploy --config deploy/cloudflare/wrangler.toml
 
 5. Configure wildcard DNS (`*.<domain>` and `<domain>`) in Cloudflare and attach a custom route or Worker custom domain for `*.<domain>` so every `<slug>.<domain>` resolves to the Worker.
 
-## 4. Deploy self-hosted workerd or Docker
+## 4. Self-host with `workerd` Docker
 
-### Self-hosted `workerd`
-
-`deploy/workerd/` provides `Dockerfile` and `config.capnp` to run `crates/twenty-worker` on self-hosted `workerd`. It mounts local disk directories `/data/r2` and `/data/do` for `ARTIFACTS` and `ArtifactDO`, and reads `TWENTY_BASE_DOMAIN`, `TWENTY_TOKEN`, `TWENTY_SIGNING_SECRET`, and optional `TWENTY_DOMAIN_ALLOW_SECRET` from the environment.
+`deploy/workerd/` provides `Dockerfile` and `config.capnp` to run `crates/twenty-worker` inside a self-hosted `workerd` container. It mounts local disk directories `/data/r2` and `/data/do` for `ARTIFACTS` and `ArtifactDO`, and reads `TWENTY_BASE_DOMAIN`, `TWENTY_TOKEN`, `TWENTY_SIGNING_SECRET`, and optional `TWENTY_DOMAIN_ALLOW_SECRET` from the environment.
 
 ```bash
 docker build -f deploy/workerd/Dockerfile -t twenty-workerd .
@@ -96,26 +85,14 @@ docker run -p 8787:8787 \
   twenty-workerd
 ```
 
-### Self-hosted Docker (native binary)
-
-`deploy/docker/docker-compose.yml` builds `deploy/docker/Dockerfile` and runs `twenty serve` on port `8787` with a persistent `/data` volume:
-
-```bash
-TWENTY_BASE_DOMAIN=share.example.com \
-TWENTY_BASE_URL=https://share.example.com \
-TWENTY_TOKEN=replace-me \
-TWENTY_SIGNING_SECRET=replace-me \
-docker compose -f deploy/docker/docker-compose.yml up -d --build
-```
-
 Place a TLS-terminating reverse proxy (such as Caddy or Nginx) in front of port `8787` and route `*.<domain>` to the container.
 
 ## 5. Configure magic-link email delivery
 
-For production magic-link login, set the three webhook mailer variables:
+For production magic-link login, set the three webhook mailer variables in your Worker environment:
 
-- `TWENTY_MAILER_URL` (`--mailer-url`): HTTPS endpoint that accepts mail delivery requests.
-- `TWENTY_MAILER_TOKEN` (`--mailer-token`): Bearer token sent in `Authorization: Bearer <token>`.
-- `TWENTY_MAILER_FROM` (`--mailer-from`): Sender email address.
+- `TWENTY_MAILER_URL`: HTTPS endpoint that accepts mail delivery requests.
+- `TWENTY_MAILER_TOKEN`: Bearer token sent in `Authorization: Bearer <token>`.
+- `TWENTY_MAILER_FROM`: Sender email address.
 
 When a user requests a magic link, `twenty` sends a JSON `POST` to `TWENTY_MAILER_URL` with `{ "from", "to", "subject", "text" }`. When `TWENTY_MAILER_URL` is unset in local development, `twenty` prints magic links to `stderr`.

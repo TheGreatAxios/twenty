@@ -1,0 +1,82 @@
+---
+title: twenty dev
+description: Start a local workerd server via wrangler dev with R2 and ArtifactDO storage.
+---
+
+# `twenty dev`
+
+`twenty dev` launches the `twenty-worker` runtime locally on `workerd` via `wrangler dev`. Local development runs the exact same Worker router, R2 bucket binding (`ARTIFACTS`), and `ArtifactDO` Durable Object as Cloudflare Workers production and self-hosted `workerd`.
+
+:::terminal
+
+```bash
+twenty dev \
+  --token dev-token \
+  --signing-secret dev-signing-secret \
+  --admin you@example.com
+```
+
+```txt
+Starting local workerd via wrangler dev on http://127.0.0.1:8787
+  config=deploy/cloudflare/wrangler.toml persist_to=./.twenty-data
+```
+
+:::
+
+- Same runtime as production: `twenty dev` executes `crates/twenty-worker` inside `workerd` with persisted R2 and `ArtifactDO` state.
+- Environment variable parity: every flag maps to a `TWENTY_*` variable used in Cloudflare Workers and self-hosted `workerd`.
+- Clean shutdown: press `Ctrl+C` to stop the local `workerd` process.
+
+## Start with custom port and persistence directory
+
+Pass `--port` and `--persist-to` to run multiple isolated instances or keep local R2 and `ArtifactDO` state in a specific folder.
+
+```bash
+twenty dev \
+  --port 8788 \
+  --persist-to ./.twenty-data \
+  --token dev-token \
+  --signing-secret local-secret \
+  --admin you@example.com
+```
+
+## Configure admins and magic links
+
+Pass `--admin` once per email address, or set `TWENTY_ADMINS` as a comma-separated list.
+
+```bash
+twenty dev \
+  --token "$TWENTY_TOKEN" \
+  --signing-secret "$TWENTY_SIGNING_SECRET" \
+  --admin alice@example.com \
+  --admin bob@example.com
+```
+
+The first `--admin` email becomes the default owner principal for bearer-token publishes. Without `TWENTY_MAILER_URL` and `TWENTY_MAILER_TOKEN`, magic links print to `stderr`. Set `TWENTY_MAILER_URL`, `TWENTY_MAILER_TOKEN`, and `TWENTY_MAILER_FROM` to POST `{ from, to, subject, text }` JSON payloads with `Authorization: Bearer <token>` to any mail webhook.
+
+## CLI options
+
+| Flag | Env var | Default | Description |
+| --- | --- | --- | --- |
+| `--port <PORT>` | `TWENTY_PORT` | `8787` | Local HTTP port passed to `wrangler dev`. |
+| `--config <PATH>` | `TWENTY_WRANGLER_CONFIG` | `deploy/cloudflare/wrangler.toml` | Path to the Wrangler configuration file for `twenty-worker`. |
+| `--persist-to <PATH>` | `TWENTY_PERSIST_TO` | `./.twenty-data` | Local directory for emulated R2 blobs and `ArtifactDO` state. |
+| `--token <TOKEN>` | `TWENTY_TOKEN` | `dev-token` | Bearer publish token injected into the Worker environment. |
+| `--signing-secret <SECRET>` | `TWENTY_SIGNING_SECRET` | `dev-signing-secret` | HMAC signing secret for signed links and `twenty_session` cookies. |
+| `--admin <EMAIL>` | `TWENTY_ADMINS` | `[]` | Admin email address. Repeatable on CLI or comma-separated in `TWENTY_ADMINS`. |
+
+## Worker environment variables
+
+These variables work identically in `twenty dev`, self-hosted `workerd`, and Cloudflare Workers:
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `TWENTY_BASE_DOMAIN` | `localhost` | Base domain for wildcard subdomain routing. |
+| `TWENTY_BASE_URL` | `http://127.0.0.1:8787` | Public base URL used for magic-link verification URLs. |
+| `TWENTY_TOKEN` | *(required in prod)* | Bearer publish token for `twenty push` and `twenty domain`. |
+| `TWENTY_SIGNING_SECRET` | *(required in prod)* | HMAC signing secret for signed links and `twenty_session` cookies. |
+| `TWENTY_ADMINS` | `""` | Comma-separated admin email addresses. |
+| `TWENTY_MAILER_URL` | — | HTTP webhook URL that receives JSON `{ from, to, subject, text }` magic-link payloads. |
+| `TWENTY_MAILER_TOKEN` | — | Bearer token sent in `Authorization: Bearer <token>` to `TWENTY_MAILER_URL`. |
+| `TWENTY_MAILER_FROM` | `noreply@<base-domain>` | Sender address included in the `from` field of webhook mail payloads. |
+| `TWENTY_DOMAIN_ALLOW_SECRET` | — | Shared secret required in `X-Twenty-Domain-Allow` for `/api/domains/allow`. |

@@ -1,11 +1,11 @@
 ---
 title: Deploy to Cloudflare
-description: Deploy twenty to Cloudflare Workers with R2 blob storage and SQLite Durable Objects.
+description: Deploy twenty to Cloudflare Workers with R2 blob storage and ArtifactDO Durable Objects.
 ---
 
 # Deploy to Cloudflare
 
-Deploy `crates/twenty-worker` to Cloudflare Workers using R2 for artifact blobs and the `ArtifactDO` SQLite Durable Object for metadata and app databases.
+Deploy `crates/twenty-worker` to Cloudflare Workers using R2 for artifact blobs and the `ArtifactDO` Durable Object for metadata and app databases.
 
 ::::steps
 
@@ -47,4 +47,4 @@ bunx wrangler deploy
 Point wildcard DNS for both `example.com` and `*.example.com` at your Worker route. Never reuse the same value for `TWENTY_TOKEN` and `TWENTY_SIGNING_SECRET`.
 :::
 
-See [`twenty serve`](/docs/cli/serve) for optional environment variables such as `TWENTY_ADMINS` and webhook mailer settings (`TWENTY_MAILER_URL`, `TWENTY_MAILER_TOKEN`, and `TWENTY_MAILER_FROM`, which POST `{ from, to, subject, text }` with `Authorization: Bearer <token>` to any mail webhook).
+See [`twenty dev`](/docs/cli/dev) for optional environment variables such as `TWENTY_ADMINS` and webhook mailer settings (`TWENTY_MAILER_URL`, `TWENTY_MAILER_TOKEN`, and `TWENTY_MAILER_FROM`, which POST `{ from, to, subject, text }` with `Authorization: Bearer <token>` to any mail webhook).

@@ -7,7 +7,7 @@ import { Badge } from 'vocs'
 
 # Auth
 
-`twenty` authenticates human users with one-time email magic links and a signed `twenty_session` cookie. Publishing and automation use the bearer `--token` configured on `twenty serve`.
+`twenty` authenticates human users with one-time email magic links and a signed `twenty_session` cookie. Publishing and automation use the bearer `TWENTY_TOKEN` configured on `twenty dev` or your `workerd` deployment.
 
 :::terminal
 
@@ -56,7 +56,7 @@ The `Set-Cookie` header uses `HttpOnly; SameSite=Lax; Path=/` on `localhost`. On
 
 ## `--admin` owners and roles
 
-Start `twenty serve` with one or more `--admin` flags (or `TWENTY_ADMINS`) to seed the initial admin allowlist. The first `--admin` email becomes the default owner principal for `--token` publishes.
+Start `twenty dev` with one or more `--admin` flags (or set `TWENTY_ADMINS` in `workerd` or Cloudflare Workers) to seed the initial admin allowlist. The first `--admin` email becomes the default owner principal for `--token` publishes.
 
 | Role | Authentication | Access |
 | --- | --- | --- |

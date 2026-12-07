@@ -7,7 +7,7 @@ import { Card, Cards } from 'vocs'
 
 # Installation
 
-`twenty` ships as a single binary for running the server (`twenty serve`) and publishing apps (`twenty push`, `twenty domain`).
+`twenty` ships as a lightweight CLI for running local `workerd` development (`twenty dev`) and publishing apps (`twenty push`, `twenty domain`).
 
 :::tip
 Set `TWENTY_SERVER` and `TWENTY_TOKEN` in your shell profile to skip `--server` and `--token` on every push.
@@ -49,7 +49,7 @@ Self-hostable artifact server and publisher for `twenty`
 Usage: twenty <COMMAND>
 
 Commands:
-  serve   Start the twenty HTTP server
+  dev     Start a local workerd server via wrangler dev
   push    Publish a single file or directory to a twenty server
   domain  Manage custom domains bound to artifacts
   help    Print this message or the help of the given subcommand(s)
@@ -70,8 +70,8 @@ Options:
     to="/docs/quickstart"
   />
   <Card
-    title="twenty serve"
-    description="Configure local SQLite, S3 storage, admins, and magic-link email."
-    to="/docs/cli/serve"
+    title="twenty dev"
+    description="Run local workerd with R2, ArtifactDO, admins, and magic-link email."
+    to="/docs/cli/dev"
   />
 </Cards>
