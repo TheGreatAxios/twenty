@@ -1,0 +1,139 @@
+---
+title: twenty.self
+description: Read, update, version, and roll back live index.html with window.twenty.self.
+---
+
+import { Badge } from 'vocs'
+
+# `twenty.self` <Badge variant="warning">Owner / Agent</Badge>
+
+`twenty.self` lets an app or agent read and update its own live `index.html`, save immutable version snapshots, and roll back to any prior snapshot. Enable it at publish time with `--grant 'self={}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  const { html } = await window.twenty.self.read();
+  const saved = await window.twenty.self.write({
+    html: html.replace("Draft", "Published"),
+  });
+  console.log(saved.version);
+</script>
+```
+
+```text
+"1700000004000-a1b2c3d4"
+```
+
+- Owner-only by default: `--grant 'self={}'` allows the signed-in owner (session or bearer token) and agents, and rejects anonymous or non-owner visitors with HTTP `403`.
+- Immutable snapshots: every `write()` saves a collision-free `<unix_ms>-<sha256_8>` snapshot before updating live `index.html`.
+- Instant rollback: restore any saved snapshot ID without re-uploading from the CLI.
+- HTML validation: rejects empty documents, missing document tags, and payloads over 2 MB before writing.
+- Automatic cleanup: deleting the app deletes all of its saved version snapshots.
+
+## Read live HTML with `self.read()`
+
+Return the current live `index.html` content, content type, and byte length.
+
+```html
+<script type="module">
+  const res = await window.twenty.self.read();
+  // {
+  //   html: "<!doctype html><html><body>Hello</body></html>",
+  //   content_type: "text/html; charset=utf-8",
+  //   size_bytes: 46
+  // }
+</script>
+```
+
+## Write a new version with `self.write()`
+
+Validate the HTML string, save an immutable version snapshot, and update live `index.html`.
+
+```html
+<script type="module">
+  const res = await window.twenty.self.write({
+    html: "<!doctype html><html><body>Updated page</body></html>",
+  });
+  // {
+  //   ok: true,
+  //   version: "1700000004000-a1b2c3d4",
+  //   size_bytes: 53
+  // }
+</script>
+```
+
+## List saved versions with `self.versions()`
+
+Return all saved immutable version snapshot identifiers for the app.
+
+```html
+<script type="module">
+  const { versions } = await window.twenty.self.versions();
+  // {
+  //   versions: ["1700000004000-a1b2c3d4", "1700000005000-e5f60718"]
+  // }
+</script>
+```
+
+## Restore a snapshot with `self.rollback()`
+
+Restore a previously saved snapshot to live `index.html`.
+
+```html
+<script type="module">
+  const res = await window.twenty.self.rollback({
+    version: "1700000004000-a1b2c3d4",
+  });
+  // {
+  //   ok: true,
+  //   restored_version: "1700000004000-a1b2c3d4",
+  //   size_bytes: 53
+  // }
+</script>
+```
+
+## Access control modes
+
+Choose one of three grant configurations depending on who should edit the app:
+
+| Grant | Who can call `read`, `write`, `versions`, `rollback` |
+| --- | --- |
+| `--grant 'self={}'` | Signed-in app owner (session or bearer token) and agents. Anonymous and non-owner visitors receive HTTP `403`. |
+| `--grant 'self={"public_write":true}'` | Any visitor (including anonymous browsers on `--public` apps), the app owner, and agents. |
+| `--grant 'self={"allow":["agent"]}'` | Agents only. Browser viewers (including the app owner) receive HTTP `403`, and `self` is omitted from `window.twenty`. |
+
+```bash
+# Default: owner and agents only
+twenty push ./notes.html --slug notes --public --grant 'self={}'
+
+# Collaborative public sandbox: any visitor can edit and roll back
+twenty push ./wiki.html --slug wiki --public --grant 'self={"public_write":true}'
+
+# Agent-only self-editing: locked out of browser clients
+twenty push ./report.html --slug report --public --grant 'self={"allow":["agent"]}'
+```
+
+See [Grants](/docs/security/grants) and [Auth](/docs/security/auth) for caller scope and session rules.
+
+## HTML validation rules
+
+Every `self.write()` call enforces three checks before saving a snapshot:
+- Non-empty: `html` must contain non-whitespace characters (HTTP `400` otherwise).
+- Size cap: `html` must be at most 2 MB (`2097152` bytes; HTTP `413` otherwise).
+- Document tags: `html` must contain `<html` or `<!doctype` (case-insensitive) and a closing `</html>` tag (HTTP `400` otherwise).
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `public_write` | `boolean` | `false` | Set to `true` to let anonymous and non-owner visitors call `read`, `write`, `versions`, and `rollback`. |
+| `allow` | `("viewer" \| "agent")[]` | `["viewer", "agent"]` | Set to `["agent"]` to restrict `self` strictly to agent callers. |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Empty `html`, missing `<html`/`<!doctype` or `</html>`, unknown request field, non-empty body on `read`/`versions`, or non-boolean `public_write` at publish time. |
+| `403` | `self` is not granted, caller is excluded by `allow`, or browser viewer is not the app owner while `public_write` is `false`. |
+| `404` | Live `index.html` not found on `read`, version snapshot not found on `rollback`, or unknown method. |
+| `413` | `html` exceeds 2 MB (`2097152` bytes). |

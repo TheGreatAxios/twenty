@@ -1,0 +1,71 @@
+---
+title: twenty.id
+description: Read the signed-in caller identity with window.twenty.id.
+---
+
+# `twenty.id`
+
+`twenty.id` reads the authentication status and principal identifier of the current caller. Enable it at publish time with `--grant 'id={}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  const me = await window.twenty.id.me();
+  console.log(me);
+</script>
+```
+
+```json
+{ "authenticated": true, "id": "alice@example.com" }
+```
+
+- Zero parameters: `id.me()` takes no arguments.
+- Safe for public apps: returns `{ authenticated: false, id: null }` for anonymous visitors instead of throwing.
+- Cross-subdomain sign-in: reads the signed `twenty_session` cookie across all app subdomains.
+- No secrets exposed: returns only authentication status and the caller identifier.
+
+## Read the caller with `id.me()`
+
+Call `window.twenty.id.me()` to inspect whether the current visitor has an active session.
+
+```html
+<script type="module">
+  const { authenticated, id } = await window.twenty.id.me();
+  if (!authenticated) {
+    console.log("Anonymous visitor");
+  } else {
+    console.log(`Signed in as ${id}`);
+  }
+</script>
+```
+
+Authenticated callers receive:
+
+```json
+{ "authenticated": true, "id": "alice@example.com" }
+```
+
+Anonymous visitors on a `--public` app receive:
+
+```json
+{ "authenticated": false, "id": null }
+```
+
+## Subdomain sessions (`twenty_session`)
+
+When a user signs in, the server sets an `HttpOnly; SameSite=Lax; Path=/` cookie named `twenty_session`. On a configured custom domain, the server also sets `Domain=.<your-domain>; Secure` so one sign-in works across every `<slug>.<your-domain>` app.
+
+See [Auth](/docs/security/auth) for sign-in flows and caller role rules.
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| *(none)* | — | `{}` | Enable with `--grant 'id={}'`. No extra policy fields. |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Request body is non-empty. |
+| `403` | `id` is not granted to this app. |

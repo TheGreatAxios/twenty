@@ -1,0 +1,63 @@
+---
+title: window.twenty
+description: Load /client/twenty.js and inspect active browser APIs on window.twenty.
+---
+
+import { Card, Cards } from 'vocs'
+
+# `window.twenty`
+
+Every app served by `twenty` includes `/client/twenty.js` automatically with no npm install or build step. Add one script tag to attach the frozen `window.twenty` object, populated only with grants enabled for that app.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  const caps = await window.twenty.capabilities();
+  console.log(Object.keys(caps));
+</script>
+```
+
+```json
+["db", "fs", "id"]
+```
+
+- Zero dependencies: served directly from the same origin at `/client/twenty.js`.
+- Least privilege: ungranted plugins are omitted from `window.twenty`.
+- Caller isolation: grants scoped to `"allow": ["agent"]` never appear in the browser client.
+- Frozen surface: `window.twenty` and every plugin namespace are frozen with `Object.freeze`.
+- Runtime introspection: `window.twenty.capabilities()` returns active policies and method schemas.
+
+## Inspect active grants
+
+Call `window.twenty.capabilities()` to read the active grant policies and method schemas for the current app.
+
+```html
+<script type="module">
+  const caps = await window.twenty.capabilities();
+  console.log(caps.db.max_mb); // 5
+</script>
+```
+
+Ungranted plugins are omitted from the returned object.
+
+## Available APIs
+
+| API | Grant | Scope | Purpose |
+| --- | --- | --- | --- |
+| `window.twenty.db` | `--grant 'db={}'` | Browser / Agent | Store, read, list, and delete JSON records per app. |
+| `window.twenty.fs` | `--grant 'fs={}'` | Browser / Agent | Upload, read, and delete text or binary files per app. |
+| `window.twenty.id` | `--grant 'id={}'` | Browser / Agent | Read the signed-in caller identity (`id.me`). |
+| `window.twenty.invites` | `--grant 'invites={}'` | Admin only | Manage the server member email allowlist from an admin app. |
+| `window.twenty.apps` | `--grant 'apps={}'` | Browser / Agent | Discover visible apps and read exported `twenty.db` collections (`apps.list`, `apps.get`). |
+| `window.twenty.self` | `--grant 'self={}'` | Owner / Agent | Read, update, version, and roll back live `index.html`. |
+
+## API reference
+
+<Cards>
+  <Card title="twenty.db" description="JSON key-value collections, access modes, and prefix queries." to="/docs/api/db" />
+  <Card title="twenty.fs" description="Per-app UTF-8 text and base64 binary file storage." to="/docs/api/fs" />
+  <Card title="twenty.id" description="Read signed-in caller identity and subdomain session cookies." to="/docs/api/id" />
+  <Card title="twenty.invites" description="Manage the permanent server member allowlist from an admin app." to="/docs/api/invites" />
+  <Card title="twenty.apps" description="Read exported database collections across apps with owner-match privacy." to="/docs/api/apps" />
+  <Card title="twenty.self" description="Read, update, snapshot, and roll back live index.html." to="/docs/api/self" />
+</Cards>

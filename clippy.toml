@@ -1,0 +1,9 @@
+cognitive-complexity-threshold = 18
+too-many-lines-threshold = 90
+too-many-arguments-threshold = 6
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Use twenty_core::Clock instead of calling SystemTime::now() directly." },
+    { path = "std::collections::hash_map::RandomState::new", reason = "Use getrandom for cryptographic tokens instead of RandomState" },
+]

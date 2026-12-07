@@ -1,0 +1,145 @@
+---
+title: twenty.apps
+description: Read exported database collections from other apps with window.twenty.apps.
+---
+
+import { Badge } from 'vocs'
+
+# `twenty.apps` <Badge variant="info">Read only</Badge>
+
+`twenty.apps` reads exported `twenty.db` collections from other apps on your server without duplicating data. Enable it on the reader app with `--grant 'apps={}'` or `--grant 'apps={"slugs":["roadmap"]}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  const { items } = await window.twenty.apps.get({ slug: "roadmap", collection: "milestones" });
+  const status = await window.twenty.apps.get({
+    slug: "roadmap",
+    collection: "milestones",
+    key: "q2-launch",
+    path: "status",
+  });
+  console.log(items.length, status.value);
+</script>
+```
+
+```text
+3 "shipped"
+```
+
+- Read-only by design: reader apps can never write to or delete records in another app.
+- Explicit exports: source apps expose only collections listed in `db.exports`.
+- Slug allowlisting: restrict a reader app to specific source slugs with `slugs`.
+- Owner-match privacy: private source apps stay invisible unless the reader app and signed-in caller share the same owner.
+- Nested field reads: pass a dot-separated `path` to read one field or array index without parsing the full document.
+
+## Export collections on the source app
+
+Add an `exports` map to the source app `db` grant with an optional JSON schema per collection.
+
+```bash
+twenty push ./roadmap --slug roadmap --public \
+  --grant 'db={"exports":{"milestones":{"schema":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string"}}}}}}'
+```
+
+Unlisted collections remain private to the source app.
+
+## Grant `apps` on the reader app
+
+List allowed source slugs in `slugs`, or pass `apps={}` (equivalent to `["*"]`) to allow all visible apps.
+
+```bash
+twenty push ./dashboard.html --slug dashboard --public \
+  --grant 'apps={"slugs":["roadmap"]}'
+```
+
+## List visible apps with `apps.list()`
+
+Return every visible app allowed by the grant policy along with its exported collections and schemas.
+
+```html
+<script type="module">
+  const { apps } = await window.twenty.apps.list();
+  // {
+  //   apps: [
+  //     {
+  //       slug: "roadmap",
+  //       url: "https://roadmap.example.com",
+  //       visibility: "public",
+  //       updated_at: 1735689600,
+  //       exports: { milestones: { schema: { ... } } }
+  //     }
+  //   ]
+  // }
+</script>
+```
+
+## Read collections, records, or fields with `apps.get()`
+
+Call `window.twenty.apps.get({ slug, collection, key?, prefix?, path? })` to read exported data in two modes:
+
+- Omit `key` to list all records in `collection`, with an optional key `prefix` filter.
+- Pass `key` to read a single record, with an optional dot-separated `path` to read a nested object field or array index.
+
+```html
+<script type="module">
+  // List all records matching a key prefix
+  const list = await window.twenty.apps.get({
+    slug: "roadmap",
+    collection: "milestones",
+    prefix: "q2-",
+  });
+  // {
+  //   slug: "roadmap",
+  //   collection: "milestones",
+  //   schema: { ... },
+  //   items: [{ key: "q2-launch", value: { title: "Launch", status: "shipped" } }]
+  // }
+
+  // Read one record or a nested field by key
+  const milestone = await window.twenty.apps.get({
+    slug: "roadmap",
+    collection: "milestones",
+    key: "q2-launch",
+  });
+  const status = await window.twenty.apps.get({
+    slug: "roadmap",
+    collection: "milestones",
+    key: "q2-launch",
+    path: "status",
+  });
+  // {
+  //   found: true,
+  //   slug: "roadmap",
+  //   collection: "milestones",
+  //   key: "q2-launch",
+  //   path: "status",
+  //   value: "shipped",
+  //   schema: { ... }
+  // }
+</script>
+```
+
+Do not pass `key` and `prefix` together, and pass `path` only when `key` is set.
+
+## Owner-match privacy rules
+
+Source app visibility follows two rules:
+- `--public` source apps are visible to any reader app whose `slugs` allowlist permits them.
+- Private or signed source apps are visible only when the reader app has the same owner and the signed-in caller is that owner.
+
+Hidden or missing apps return HTTP `404` so private slugs cannot be probed.
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `slugs` | `string[]` | `["*"]` | Allowed source app slugs, or `["*"]` to allow all visible apps. |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Invalid slug, invalid collection name, invalid key, invalid prefix, both `key` and `prefix` set, `path` without `key`, or unknown request field. |
+| `403` | `apps` is not granted, target slug is outside `slugs`, or collection is not in `db.exports`. |
+| `404` | Target app does not exist or is not visible to the caller. |

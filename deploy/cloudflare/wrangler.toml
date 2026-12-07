@@ -1,0 +1,33 @@
+name = "twenty"
+main = "../../crates/twenty-worker/build/worker/shim.mjs"
+compatibility_date = "2025-01-01"
+
+[build]
+cwd = "../../crates/twenty-worker"
+command = "worker-build --release"
+
+[assets]
+directory = "../../site/dist/public"
+binding = "ASSETS"
+not_found_handling = "none"
+run_worker_first = true
+
+[vars]
+TWENTY_BASE_DOMAIN = "share.example.com"
+
+# Set secrets via:
+#   bunx wrangler secret put TWENTY_TOKEN
+#   bunx wrangler secret put TWENTY_SIGNING_SECRET
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "twenty-artifacts"
+
+[durable_objects]
+bindings = [
+  { name = "ARTIFACT_DO", class_name = "ArtifactDO" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ArtifactDO"]

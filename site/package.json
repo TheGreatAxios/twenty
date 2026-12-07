@@ -1,0 +1,16 @@
+{
+  "name": "twenty-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vocs dev",
+    "build": "vocs build && rm -rf dist/public/_root.d dist/public/assets/playground-modal* dist/public/assets/takumi_wasm_bg* dist/public/assets/OpenApiPage* dist/public/assets/openapi-client* dist/public/assets/highlights-* dist/public/assets/bundle-web-* dist/public/assets/wasm-* dist/public/assets/cpp-* dist/public/assets/vue-vine-* dist/public/assets/angular-ts-* dist/public/assets/php-* dist/public/assets/blade-* dist/public/assets/less-* dist/public/assets/python-*",
+    "preview": "vocs preview"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vocs": "^2.14.1",
+    "waku": "^1.0.0-rc.5"
+  }
+}

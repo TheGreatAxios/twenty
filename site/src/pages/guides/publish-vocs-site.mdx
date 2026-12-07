@@ -1,0 +1,44 @@
+---
+title: Publish a Vocs Site
+description: Configure Vocs for full-static output, build ./dist/public, and push it to twenty.sh with unsafe_eval enabled.
+---
+
+# Publish a Vocs Site
+
+Vocs can emit a complete static HTML bundle for every page. Push `./dist/public` to `twenty` with `unsafe_eval: true` so the site serves with zero server runtime.
+
+::::steps
+
+##### Configure Vocs for `full-static`
+
+Set `renderStrategy: 'full-static'` and `head: { base: false }` in `vocs.config.ts` so relative assets resolve cleanly on `localhost` and custom domains.
+
+```ts [vocs.config.ts]
+import { defineConfig } from "vocs/config";
+
+export default defineConfig({
+  title: "My Docs",
+  renderStrategy: "full-static",
+  head: { base: false },
+});
+```
+
+##### Build and push `./dist/public`
+
+Run the Vocs build, then push `./dist/public` with `indexable: true` and `unsafe_eval: true`.
+
+```bash
+bun run build
+twenty push ./dist/public \
+  --slug my-docs \
+  --public \
+  --grant 'security-headers={"indexable":true,"unsafe_eval":true}'
+```
+
+::::
+
+:::tip
+Vocs evaluates parts of its runtime configuration in the browser. Pass `"unsafe_eval":true` so the default strict CSP does not block client hydration.
+:::
+
+See [`twenty push`](/docs/cli/push) and [Grants](/docs/security/grants) for security header and caching options.

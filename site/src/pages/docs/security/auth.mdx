@@ -1,0 +1,89 @@
+---
+title: Auth
+description: Authenticate users with email magic links, twenty_session cookies, --admin owners, and member invites.
+---
+
+import { Badge } from 'vocs'
+
+# Auth
+
+`twenty` authenticates human users with one-time email magic links and a signed `twenty_session` cookie. Publishing and automation use the bearer `--token` configured on `twenty serve`.
+
+:::terminal
+
+```bash
+curl -i -X POST http://127.0.0.1:8787/api/auth/magic-link \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com"}'
+```
+
+```txt
+HTTP/1.1 202 Accepted
+{"status":"sent"}
+```
+
+:::
+
+- Allowlist-first sign-in: only `--admin` emails and invited members can request a magic link.
+- Cross-subdomain sessions: one `twenty_session` cookie works across every `<slug>.<base-domain>` app.
+- Zero external mail setup in dev: magic links print to server `stderr` until you set `TWENTY_MAILER_URL` and `TWENTY_MAILER_TOKEN`, which POST `{ from, to, subject, text }` with `Authorization: Bearer <token>` to any mail webhook using `TWENTY_MAILER_FROM` as the sender.
+
+## Request a magic link (`POST /api/auth/magic-link`)
+
+Send a `POST` request to `/api/auth/magic-link` on the root server host (never an app subdomain) with an allowlisted email address.
+
+```bash
+curl -X POST https://share.example.com/api/auth/magic-link \
+  -H 'content-type: application/json' \
+  -d '{"email":"alice@example.com"}'
+```
+
+The server returns `202 Accepted` with `{"status":"sent"}` and delivers a 15-minute verification link to `/api/auth/verify?token=...`. Unlisted emails receive `403 Forbidden`.
+
+## Verify and set `twenty_session` (`GET /api/auth/verify`)
+
+Opening the verification URL validates the one-time token and sets the `twenty_session` cookie for 7 days.
+
+```bash
+curl -i "http://127.0.0.1:8787/api/auth/verify?token=<token>"
+```
+
+```json
+{ "principal": { "id": "alice@example.com" } }
+```
+
+The `Set-Cookie` header uses `HttpOnly; SameSite=Lax; Path=/` on `localhost`. On a configured production domain, `twenty` also adds `Domain=.<base-domain>; Secure` so the cookie covers all private subdomains.
+
+## `--admin` owners and roles
+
+Start `twenty serve` with one or more `--admin` flags (or `TWENTY_ADMINS`) to seed the initial admin allowlist. The first `--admin` email becomes the default owner principal for `--token` publishes.
+
+| Role | Authentication | Access |
+| --- | --- | --- |
+| **Visitor** | None, or `--signed` URL | Open `--public` or signed apps and call viewer grants. |
+| **Signed-in user** | `twenty_session` cookie | Open `--private` apps and read identity via `twenty.id.me()`. |
+| **Admin** <Badge variant="warning">Admin only</Badge> | `--admin` email or `--token` | Push apps, bind domains, read `append_only` rows, and manage invites. |
+| **Agent** <Badge variant="warning">Agent only</Badge> | Automation caller kind `agent` | Call grants scoped to `"allow": ["agent"]`. |
+
+See [twenty.id](/docs/api/id) for reading identity in the browser.
+
+## Invites overview
+
+Admins can add, list, and remove allowlisted teammates at runtime from an admin-owned app using `window.twenty.invites`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  await window.twenty.invites.add({ email: "sam@example.com", role: "member", scopes: ["team-notes"] });
+  const { members } = await window.twenty.invites.list();
+</script>
+```
+
+Both the app owner and the signed-in caller must be listed in `--admin`, or calls return `403 Forbidden`.
+
+## Endpoints
+
+| Method & path | Body / Query | Success | Errors |
+| --- | --- | --- | --- |
+| `POST /api/auth/magic-link` | `{"email":"..."}` | `202` `{"status":"sent"}` | `400` invalid email, `403` not allowlisted, `404` auth disabled |
+| `GET /api/auth/verify` | `?token=<token>` | `200` + `Set-Cookie: twenty_session=...` | `401` invalid or expired token, `404` auth disabled |

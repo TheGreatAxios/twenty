@@ -1,0 +1,99 @@
+---
+title: Grants
+description: Enable per-app server capabilities with --grant plugin=json, scope callers with allow, and configure security-headers.
+---
+
+import { Badge } from 'vocs'
+
+# Grants
+
+Every app runs in a static sandbox with zero server access by default. Pass `--grant plugin={json}` on `twenty push` to enable a capability with an explicit policy, while unlisted plugins return `403 Forbidden`.
+
+```bash
+twenty push ./my-app --slug notes --public --grant 'db={"max_mb":10}'
+```
+
+- Static sandbox by default: ungranted apps receive strict CSP headers and zero plugin access.
+- Explicit limits: each grant accepts a JSON policy object to cap storage, budgets, or caller roles.
+- Replaced on re-push: every `twenty push` replaces the full grant list for that slug.
+
+## Enable multiple grants
+
+Repeat `--grant` once for each plugin the app needs.
+
+```bash
+twenty push ./my-app \
+  --slug notes \
+  --public \
+  --grant 'db={"max_mb":10}' \
+  --grant 'id={}'
+```
+
+:::warning
+Every `twenty push` replaces the full grant list with the flags in that command. Pass every `--grant` flag the app still needs on each re-push.
+:::
+
+## Scope callers with `allow`
+
+Add `"allow"` to restrict a grant to `"viewer"` (browser calls), `"agent"` <Badge variant="warning">Agent only</Badge> (trusted automation), or both (default for most plugins).
+
+```bash
+twenty push ./my-app \
+  --slug status \
+  --public \
+  --grant 'db={"allow":["viewer","agent"]}' \
+  --grant 'self={"allow":["agent"]}'
+```
+
+Call `window.twenty.capabilities()` in the browser to inspect which viewer-allowed grants are active at runtime.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  const caps = await window.twenty.capabilities();
+  if (caps.db) {
+    console.log(`Database limit: ${caps.db.max_mb} MB`);
+  }
+</script>
+```
+
+## Configure `security-headers`
+
+Every pushed app ships with `X-Robots-Tag: noindex`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `STRICT_CSP` by default. Adding a capability grant such as `db`, `fs`, `apps`, or `id` switches to the granted app CSP so same-origin scripts and plugin calls can run.
+
+Relax specific browser security headers with `--grant security-headers={json}`:
+
+:::code-group
+
+```bash [Public site]
+twenty push ./site \
+  --slug web \
+  --public \
+  --grant 'security-headers={
+    "indexable": true,
+    "origins": ["https://api.example.com"],
+    "frame_ancestors": ["https://app.example.com"],
+    "cache_max_age": 3600
+  }'
+```
+
+```bash [Vocs]
+twenty push ./dist/public \
+  --slug docs \
+  --public \
+  --grant 'security-headers={"indexable":true,"unsafe_eval":true}'
+```
+
+:::
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `indexable` | `boolean` | `false` | Removes `X-Robots-Tag: noindex` so search engines can index the site. |
+| `unsafe_eval` | `boolean` | `false` | Appends `'unsafe-eval'` to `script-src` for frameworks such as Vocs. |
+| `origins` | `string[]` | `[]` | Adds explicit HTTPS origins (or `http://localhost`) to `script-src`, `style-src`, and `connect-src`. |
+| `frame_ancestors` | `string[]` | `[]` | Allows `'self'` and the listed HTTPS origins to embed the app in an iframe. |
+| `cache_max_age` | `integer` | — | Sets `Cache-Control` on `--public` apps from `0` to `31536000` seconds. |
+
+`cache_max_age: 0` sends `Cache-Control: no-store`. Values from `1` to `86399` send `public, max-age=<seconds>`, and values of `86400` or higher add `immutable`. Wildcards (`*`), paths, queries, and plain `http://` hosts outside `localhost` fail at push time with HTTP `400`.
+
+See [window.twenty](/docs/api) for the full client API reference.

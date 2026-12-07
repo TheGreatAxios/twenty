@@ -1,0 +1,70 @@
+---
+title: Visibility
+description: Control who can open an app with --private, --public, or --signed on twenty push.
+---
+
+import { Badge } from 'vocs'
+
+# Visibility
+
+Every app starts private by default so drafts and internal tools stay hidden. Pass one mutually exclusive flag on `twenty push` to choose who can open the app: `--private`, `--public`, or `--signed <seconds>`.
+
+## Private <Badge variant="success">Default</Badge>
+
+Omit the visibility flag or pass `--private` to require a signed-in admin or allowlisted member. Unauthenticated requests return `401 Unauthorized`.
+
+```bash
+twenty push ./notes --slug team-notes
+```
+
+## Public
+
+Pass `--public` so any visitor receives `200 OK` without a session cookie or token.
+
+```bash
+twenty push ./site --slug landing --public
+```
+
+## Signed link
+
+Pass `--signed <seconds>` to mint a temporary URL signed with `--signing-secret`. Requests return `401 Unauthorized` after expiry or tampering.
+
+:::terminal
+
+```bash
+twenty push ./preview --slug client-draft --signed 3600
+```
+
+```txt
+https://client-draft.localhost/?exp=1770003600&sig=...
+```
+
+:::
+
+## Switch visibility on re-push
+
+Push the same `--slug` with a different visibility flag to change access immediately without deleting the app.
+
+:::terminal
+
+```bash
+twenty push ./notes --slug team-notes --public
+```
+
+```txt
+https://team-notes.localhost/
+```
+
+:::
+
+:::warning
+Each `twenty push` replaces both the visibility flag and the full grant list. Pass every `--grant` flag the app still needs whenever you re-push.
+:::
+
+## Modes
+
+| Flag | Default | Who can open | Unauthenticated status |
+| --- | --- | --- | --- |
+| `--private` | Yes | Signed-in `--admin` emails and allowlisted members. | `401 Unauthorized` |
+| `--public` | No | Any visitor on the network. | `200 OK` |
+| `--signed <seconds>` | No | Anyone holding the unexpired signed URL. | `401 Unauthorized` |

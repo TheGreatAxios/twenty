@@ -1,0 +1,60 @@
+---
+title: Create Reusable Blocks
+description: Publish a standalone Web Component to its own slug and import it from any twenty.sh app.
+---
+
+# Create Reusable Blocks
+
+Any app on your `twenty` server can publish plain JavaScript Web Components for other apps to import. Each component runs inside the host page and talks to `/client/twenty.js` on the host app origin, so data stays isolated per app.
+
+::::steps
+
+##### Write a standalone Web Component
+
+Create a plain ES module that registers a custom element and uses `window.twenty.db` on the host page.
+
+```js [ui/note-box.js]
+class NoteBox extends HTMLElement {
+  async connectedCallback() {
+    const key = this.getAttribute("key") || "default";
+    const { found, value } = await window.twenty.db.get({ collection: "notes", key });
+    this.innerHTML = `<textarea>${found ? value.text : ""}</textarea>`;
+    this.querySelector("textarea").addEventListener("change", (e) => {
+      window.twenty.db.put({ collection: "notes", key, value: { text: e.target.value } });
+    });
+  }
+}
+customElements.define("note-box", NoteBox);
+```
+
+##### Push the component bundle to its own slug
+
+Publish the folder with `--public` so other apps can fetch its scripts.
+
+```bash
+twenty push ./ui --slug ui-kit --public
+```
+
+##### Import the block and allow its origin
+
+Load `/client/twenty.js` from your app origin and import your component module from the `ui-kit` origin.
+
+```html [app/index.html]
+<script src="/client/twenty.js"></script>
+<script type="module" src="https://ui-kit.example.com/note-box.js"></script>
+<note-box key="home"></note-box>
+```
+
+List the component origin in `security-headers` when you push the host app so the CSP allows the cross-origin module.
+
+```bash
+twenty push ./app \
+  --slug workspace \
+  --public \
+  --grant 'db={}' \
+  --grant 'security-headers={"origins":["https://ui-kit.example.com"]}'
+```
+
+::::
+
+You can also inspect the starter components in the repository `blocks/` directory for ready-made chat, table, and dock examples.

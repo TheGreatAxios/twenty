@@ -1,0 +1,16 @@
+target/
+node_modules/
+site/dist/
+crates/twenty-worker/build
+.twenty-data
+.wrangler
+.DS_Store
+.env
+.env.*
+.dev.vars
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

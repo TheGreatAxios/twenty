@@ -1,0 +1,129 @@
+---
+title: twenty.fs
+description: Upload, read, and delete per-app text and binary files with window.twenty.fs.
+---
+
+# `twenty.fs`
+
+`twenty.fs` provides per-app file storage for UTF-8 text and binary blobs. Enable it at publish time with `--grant 'fs={}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  await window.twenty.fs.put({
+    path: "notes/hello.md",
+    content_type: "text/markdown",
+    data: "# Hello from twenty.fs",
+  });
+  const file = await window.twenty.fs.get({ path: "notes/hello.md" });
+  console.log(file.data, file.size_bytes);
+</script>
+```
+
+```text
+# Hello from twenty.fs 22
+```
+
+- Private by default: uploaded files stay scoped to one app slug and are never served as public static assets.
+- Text or binary: upload UTF-8 text with `data` or binary payloads with `data_base64`.
+- Configurable cap: enforce per-file size limits with `max_mb` (default `10`, max `1024`).
+- Strict path validation: rejects traversal, leading slashes, leading underscores, and backslashes.
+- Automatic cleanup: deleting an app removes all of its uploaded files.
+
+## Upload UTF-8 text with `put()`
+
+Pass `data` to store a UTF-8 text file. `content_type` defaults to `"application/octet-stream"`.
+
+```html
+<script type="module">
+  const uploaded = await window.twenty.fs.put({
+    path: "notes/todo.txt",
+    content_type: "text/plain",
+    data: "Buy milk\n",
+  });
+  // { ok: true, path: "notes/todo.txt", content_type: "text/plain", size_bytes: 9 }
+</script>
+```
+
+## Upload binary files with `data_base64`
+
+Pass `data_base64` to store images, PDFs, or other binary data. Provide either `data` or `data_base64`, never both.
+
+```js
+async function uploadFile(inputFile) {
+  const bytes = new Uint8Array(await inputFile.arrayBuffer());
+  const data_base64 = btoa(String.fromCharCode(...bytes));
+
+  return await window.twenty.fs.put({
+    path: `images/${inputFile.name}`,
+    content_type: inputFile.type || "application/octet-stream",
+    data_base64,
+  });
+}
+```
+
+## Read a file with `get()`
+
+Read an uploaded file by path. `data` contains the UTF-8 string when the bytes are valid UTF-8, or `null` for binary files.
+
+```html
+<script type="module">
+  const file = await window.twenty.fs.get({ path: "notes/todo.txt" });
+  // {
+  //   path: "notes/todo.txt",
+  //   content_type: "text/plain",
+  //   size_bytes: 9,
+  //   data_base64: "QnV5IG1pbGsK",
+  //   data: "Buy milk\n"
+  // }
+</script>
+```
+
+## Delete a file with `delete()`
+
+Remove an uploaded file by path.
+
+```html
+<script type="module">
+  const res = await window.twenty.fs.delete({ path: "notes/todo.txt" });
+  // { deleted: true }
+</script>
+```
+
+When the path did not exist, `delete()` returns `{ deleted: false }`.
+
+:::note
+`twenty.fs` does not include a `list` method. If your app needs a directory index of uploaded paths, store the file metadata in [`twenty.db`](/docs/api/db).
+:::
+
+## Path rules (`AssetPath`)
+
+Every `path` must be a clean relative path:
+- No leading `/` and no leading `_`.
+- No `..` path segments.
+- No backslashes (`\`).
+
+Invalid paths fail with HTTP `400`.
+
+## File size cap
+
+Set `max_mb` inside the `fs` grant to limit decoded file size per upload (default `10`, max `1024`).
+
+```bash
+twenty push ./gallery.html --slug gallery --public --grant 'fs={"max_mb":5}'
+```
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_mb` | `number` | `10` | Maximum decoded file size in MB (max `1024`). |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Invalid `path`, invalid `content_type`, invalid base64, unknown field, or missing/both `data` and `data_base64`. |
+| `403` | `fs` is not granted. |
+| `404` | File does not exist on `get`. |
+| `413` | Decoded file exceeds `max_mb`. |

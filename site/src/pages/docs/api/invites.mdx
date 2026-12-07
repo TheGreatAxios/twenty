@@ -1,0 +1,94 @@
+---
+title: twenty.invites
+description: Manage the server member allowlist from an admin app with window.twenty.invites.
+---
+
+import { Badge } from 'vocs'
+
+# `twenty.invites` <Badge variant="warning">Admin only</Badge>
+
+`twenty.invites` manages the permanent member email allowlist on your `twenty` server. Enable it on an admin-owned app with `--grant 'invites={}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  await window.twenty.invites.add({ email: "teammate@example.com" });
+  const { members } = await window.twenty.invites.list();
+  console.log(members);
+</script>
+```
+
+```json
+[{ "email": "teammate@example.com", "role": "member", "scopes": [], "created_at": 1735689600 }]
+```
+
+- Dual admin check: both the app owner and the signed-in caller must be listed in `--admin` or `TWENTY_ADMINS`.
+- Upsert behavior: calling `add()` on an existing email updates its `role` and `scopes`.
+- Sensible defaults: `role` defaults to `"member"` and `scopes` defaults to `[]`.
+- Normalized emails: addresses are trimmed and lowercased automatically.
+
+## Add or update a member with `invites.add()`
+
+Add an email address to the allowlist, or update its role and scopes if it already exists.
+
+```html
+<script type="module">
+  const res = await window.twenty.invites.add({
+    email: "alice@example.com",
+    role: "member",
+    scopes: ["billing"],
+  });
+  // { ok: true, email: "alice@example.com", role: "member", scopes: ["billing"] }
+</script>
+```
+
+Omit `role` and `scopes` to use the defaults (`"member"` and `[]`).
+
+## List members with `invites.list()`
+
+Return all allowlisted member records on the server.
+
+```html
+<script type="module">
+  const { members } = await window.twenty.invites.list();
+  // {
+  //   members: [
+  //     { email: "alice@example.com", role: "member", scopes: ["billing"], created_at: 1735689600 }
+  //   ]
+  // }
+</script>
+```
+
+## Remove a member with `invites.remove()`
+
+Delete an email address from the allowlist.
+
+```html
+<script type="module">
+  const res = await window.twenty.invites.remove({ email: "alice@example.com" });
+  // { removed: true, email: "alice@example.com" }
+</script>
+```
+
+When the email was not on the allowlist, `remove()` returns `{ removed: false, email }`.
+
+## Dual `--admin` enforcement
+
+Every `invites` call verifies two conditions before executing:
+1. The signed-in caller email is in `--admin` (or `TWENTY_ADMINS`).
+2. The owner of the app making the call is also in `--admin` (or `TWENTY_ADMINS`).
+
+If either check fails, or if the caller is anonymous, the server returns HTTP `403`. See [Auth](/docs/security/auth) for sign-in and admin allowlist setup.
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| *(none)* | — | `{}` | Enable with `--grant 'invites={}'`. No extra policy fields. |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Invalid email address, unknown request field, or non-empty body on `list`. |
+| `403` | `invites` is not granted, caller is not authenticated, caller is not an admin, or app owner is not an admin. |

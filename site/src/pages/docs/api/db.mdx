@@ -1,0 +1,177 @@
+---
+title: twenty.db
+description: Store, query, and protect per-app JSON records with window.twenty.db.
+---
+
+# `twenty.db`
+
+`twenty.db` gives each app an isolated JSON key-value store organized into named collections. Enable it at publish time with `--grant 'db={}'`.
+
+```html
+<script src="/client/twenty.js"></script>
+<script type="module">
+  await window.twenty.db.put({
+    collection: "tasks",
+    key: "work.ship-docs",
+    value: { title: "Ship docs", done: false },
+  });
+  const { items } = await window.twenty.db.list({ collection: "tasks", prefix: "work." });
+  console.log(items);
+</script>
+```
+
+```json
+[{ "key": "work.ship-docs", "value": { "title": "Ship docs", "done": false } }]
+```
+
+- Slug-isolated storage: local servers use SQLite and Cloudflare deployments use Durable Objects.
+- Five collection modes: `read_write`, `public_read`, `append_only`, `public_append`, and `token_owned`.
+- Capability tokens: `token_owned` mints an unguessable `write_token` per key and unlocks linked child reads.
+- Built-in limits: enforce per-value `max_mb` (default `5`, max `1024`) and per-slug `max_rows`.
+- Automatic cleanup: deleting an app removes all of its `twenty.db` rows.
+
+## Write a record with `put()`
+
+Store or overwrite a JSON value under a collection and key.
+
+```html
+<script type="module">
+  const res = await window.twenty.db.put({
+    collection: "tasks",
+    key: "review-pr",
+    value: { title: "Review PR", done: false },
+  });
+  // { ok: true, collection: "tasks", key: "review-pr" }
+</script>
+```
+
+In a `token_owned` collection, creating a new key returns `{ ok: true, collection, key, write_token }`. Pass `write_token` on later updates to the same key.
+
+## Read one record with `get()`
+
+Read a single JSON value by collection and key.
+
+```html
+<script type="module">
+  const res = await window.twenty.db.get({
+    collection: "tasks",
+    key: "review-pr",
+  });
+  // { found: true, value: { title: "Review PR", done: false } }
+</script>
+```
+
+When the key does not exist, `get()` returns `{ found: false, value: null }`.
+
+## List records with `list()`
+
+List all records in a collection, or filter keys with `prefix`.
+
+```html
+<script type="module">
+  const { items } = await window.twenty.db.list({
+    collection: "tasks",
+    prefix: "work.",
+  });
+  // [{ key: "work.ship-docs", value: { title: "Ship docs", done: false } }]
+</script>
+```
+
+## Delete a record with `delete()`
+
+Remove one key from a collection.
+
+```html
+<script type="module">
+  const res = await window.twenty.db.delete({
+    collection: "tasks",
+    key: "review-pr",
+  });
+  // { deleted: true }
+</script>
+```
+
+When the key did not exist, `delete()` returns `{ deleted: false }`.
+
+## Identifier rules
+
+Collection names, keys, and `prefix` values accept 1 to 64 ASCII letters, digits, `-`, `_`, or `.`. Values equal to `.` or containing `..` return HTTP `400`.
+
+## Collection access modes
+
+Set per-collection rules with `collections` inside the `db` grant. Unlisted collections default to `read_write`.
+
+```bash
+twenty push ./waitlist.html --slug waitlist --public \
+  --grant 'db={"collections":{"signups":"append_only","posts":"public_read"}}'
+```
+
+| Mode | Non-owner read | Non-owner insert | Non-owner overwrite / delete |
+| --- | --- | --- | --- |
+| `read_write` (default) | Allowed | Allowed | Allowed |
+| `public_read` | Allowed | `403` | `403` |
+| `append_only` | `403` (unless linked via `token_collections`) | Allowed | `403` |
+| `public_append` | Allowed | Allowed | `403` |
+| `token_owned` | Allowed | Allowed (returns `write_token`) | Requires `write_token` |
+
+Owners with a valid admin session or `Authorization: Bearer <TWENTY_TOKEN>` bypass non-owner restrictions on every mode. See [Auth](/docs/security/auth) for bearer token and admin session details.
+
+## Scoped rooms with `token_owned` and `token_collections`
+
+Map a child `append_only` collection to a `token_owned` owner collection in `token_collections`. Holding the owner `write_token` lets a caller read child keys prefixed with `<owner_key>.`.
+
+```bash
+twenty push ./poll --slug poll --public \
+  --grant 'db={"collections":{"rooms":"token_owned","votes":"append_only"},"token_collections":{"votes":"rooms"}}'
+```
+
+```html
+<script type="module">
+  const { write_token } = await window.twenty.db.put({
+    collection: "rooms",
+    key: "friday-lunch",
+    value: { title: "Lunch spot" },
+  });
+
+  await window.twenty.db.put({
+    collection: "votes",
+    key: "friday-lunch.ada",
+    value: { choice: "Ramen" },
+  });
+
+  const { items } = await window.twenty.db.list({
+    collection: "votes",
+    prefix: "friday-lunch.",
+    write_token,
+  });
+</script>
+```
+
+## Size and row limits
+
+Cap serialized JSON payload size with `max_mb` (default `5`, max `1024`) and total rows per slug with `max_rows`.
+
+```bash
+twenty push ./waitlist.html --slug waitlist --public \
+  --grant 'db={"collections":{"signups":"append_only"},"max_mb":1,"max_rows":500}'
+```
+
+Exceeding either limit rejects the write with HTTP `413`.
+
+## Grant policy
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_mb` | `number` | `5` | Maximum serialized JSON size per value in MB (max `1024`). |
+| `collections` | `Record<string, Mode>` | `{}` | Per-collection access mode (`read_write`, `public_read`, `append_only`, `public_append`, `token_owned`). |
+| `token_collections` | `Record<string, string>` | `{}` | Maps a child `append_only` collection to a `token_owned` owner collection for prefix reads. |
+| `max_rows` | `integer` | none | Maximum total rows allowed across the app slug. |
+| `exports` | `object` | `{}` | Collections exposed read-only to other apps. |
+
+## Errors
+
+| Status | Cause |
+| --- | --- |
+| `400` | Invalid collection name, invalid key or `prefix`, or unknown request field. |
+| `403` | `db` is not granted, caller violates a collection policy, or `write_token` is missing or invalid. |
+| `413` | Serialized value exceeds `max_mb`, or slug reached `max_rows`. |

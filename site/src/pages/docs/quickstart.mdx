@@ -1,0 +1,116 @@
+---
+title: Quickstart
+description: Start a local twenty server, push a page, and ship an update.
+---
+
+import { Card, Cards } from 'vocs'
+
+# Quickstart
+
+Go from an empty directory to a live local app in two minutes.
+
+:::info
+Install the `twenty` CLI from the [Installation guide](/docs) before you begin.
+:::
+
+::::steps
+
+##### Start the server
+
+Run `twenty serve` in an empty directory and keep this terminal open:
+
+:::terminal
+
+```bash
+twenty serve \
+  --data-dir ./.twenty-data \
+  --token dev-token \
+  --signing-secret dev-signing-secret
+```
+
+```txt
+twenty server listening on http://127.0.0.1:8787
+```
+
+:::
+
+##### Create `index.html`
+
+In a second terminal, save a 3-line HTML file:
+
+```html [index.html]
+<!doctype html>
+<meta charset="utf-8" />
+<h1>Hello from twenty</h1>
+```
+
+##### Push the page
+
+Apps are private by default, so pass `--public` to make the page open to everyone:
+
+:::terminal
+
+```bash
+twenty push ./index.html \
+  --server http://127.0.0.1:8787 \
+  --token dev-token \
+  --slug my-app \
+  --public
+```
+
+```txt
+https://my-app.localhost/
+```
+
+:::
+
+##### Open and re-push
+
+Open `http://my-app.localhost:8787/` in your browser (or `http://127.0.0.1:8787/d/my-app/` if `*.localhost` does not resolve).
+
+Change the heading in `index.html` to `<h1>Hello from twenty (v2)</h1>` and push with the same `--slug` to replace the live page:
+
+:::terminal
+
+```bash
+twenty push ./index.html \
+  --server http://127.0.0.1:8787 \
+  --token dev-token \
+  --slug my-app \
+  --public
+```
+
+```txt
+https://my-app.localhost/
+```
+
+:::
+
+Refresh the page to see the updated heading.
+
+::::
+
+## Next steps
+
+<Cards>
+  <Card
+    title="Visibility"
+    description="Control private, public, and expiring signed links."
+    to="/docs/security/visibility"
+  />
+  <Card
+    title="Auth"
+    description="Sign in with magic links, session cookies, and admin allowlists."
+    to="/docs/security/auth"
+  />
+  <Card
+    title="Grants"
+    description="Enable server plugins and security headers for specific apps."
+    to="/docs/security/grants"
+  />
+  <Card
+    title="twenty.db"
+    description="Store per-app key-value data with the built-in database."
+    to="/docs/api/db"
+  />
+</Cards>

@@ -1,0 +1,47 @@
+---
+title: Self-Host with workerd
+description: Run the compiled twenty Worker bundle on self-hosted workerd with Caddy TLS.
+---
+
+# Self-Host with workerd
+
+Run the compiled `twenty` Worker bundle on self-hosted `workerd` with local disk storage under `/data/r2` and `/data/do`, fronted by Caddy for automatic HTTPS.
+
+::::steps
+
+##### Build the workerd image
+
+Build `deploy/workerd/Dockerfile` from the repository root.
+
+```bash
+docker build -f deploy/workerd/Dockerfile -t twenty-workerd .
+```
+
+##### Start the container
+
+Run `workerd` on port `8787` with two distinct 32-byte secrets (`openssl rand -hex 32`) and a persistent `/data` volume.
+
+```bash
+docker run -d --name twenty -p 127.0.0.1:8787:8787 \
+  -e TWENTY_BASE_DOMAIN=example.com \
+  -e TWENTY_TOKEN=replace-with-random-token \
+  -e TWENTY_SIGNING_SECRET=replace-with-random-secret \
+  -v twenty_workerd_data:/data \
+  twenty-workerd
+```
+
+##### Terminate TLS with Caddy
+
+Forward the apex domain and wildcard subdomains from Caddy to `127.0.0.1:8787`.
+
+```text [Caddyfile]
+example.com, *.example.com {
+  reverse_proxy 127.0.0.1:8787
+}
+```
+
+::::
+
+:::tip
+Prefer the native Rust server with SQLite instead of `workerd`? Run `deploy/docker/docker-compose.yml`, and see [`twenty serve`](/docs/cli/serve) for all environment variables.
+:::

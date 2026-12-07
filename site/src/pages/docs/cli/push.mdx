@@ -1,0 +1,106 @@
+---
+title: twenty push
+description: Publish a single file or directory to a twenty server with visibility and capability grants.
+---
+
+# `twenty push`
+
+`twenty push` uploads a single file or a directory to a `twenty` server and prints the live URL to `stdout`. Re-pushing the same slug replaces the live app, its visibility, and its grant list in place.
+
+:::terminal
+
+```bash
+twenty push ./index.html --slug hello --public
+```
+
+```txt
+https://hello.localhost/
+```
+
+:::
+
+- Single file or folder: a single file uploads as `index.html`; a directory uploads recursively while skipping hidden dotfiles and symlinks.
+- Private by default: omit visibility flags to keep the app restricted to signed-in users.
+- Pipe-friendly output: prints only the live URL to `stdout` so scripts and agents can capture it directly.
+
+## Push a file or directory
+
+Pass a file path to publish a single page, or pass a folder path to publish a multi-file site.
+
+:::code-group
+
+```bash [Single file]
+twenty push ./report.html --slug q4-report --public
+```
+
+```bash [Directory]
+twenty push ./dist --slug docs --public
+```
+
+:::
+
+When `--slug` is omitted, `twenty` derives a lowercase slug from the file stem or directory name.
+
+## Set visibility
+
+Choose one mutually exclusive visibility flag: `--private` (default), `--public`, or `--signed <seconds>`.
+
+```bash
+twenty push ./preview --slug client-draft --signed 3600
+```
+
+See [Visibility](/docs/security/visibility) for full access rules.
+
+## Attach capability grants
+
+Repeat `--grant plugin={json}` once for each server capability the app needs.
+
+```bash
+twenty push ./app \
+  --slug notes \
+  --public \
+  --grant 'db={"max_mb":10}' \
+  --grant 'id={}'
+```
+
+:::warning
+Each `twenty push` replaces the full grant list for that slug. Pass every `--grant` flag the app still needs on every re-push.
+:::
+
+See [Grants](/docs/security/grants) for caller scopes and `security-headers` options.
+
+## Machine-readable output and exit codes
+
+By default, `twenty push` writes only the live URL (or signed URL when `--signed` is set) to `stdout`. Pass `--json` to print the full pretty-printed JSON publish response instead.
+
+:::terminal
+
+```bash
+twenty push ./index.html --slug hello --public --json
+```
+
+```json
+{
+  "slug": "hello",
+  "url": "https://hello.localhost/",
+  "visibility": "public"
+}
+```
+
+:::
+
+On success, `twenty push` exits with code `0`. On any validation, network, or HTTP error, it writes `error: <message>` to `stderr` and exits with code `1`.
+
+## Options
+
+| Flag | Env var | Default | Description |
+| --- | --- | --- | --- |
+| `<PATH>` | — | *(required)* | Single file (uploaded as `index.html`) or directory to publish. |
+| `--slug <SLUG>` | — | Derived from `<PATH>` | Explicit artifact slug. |
+| `--private` | — | `true` | Require a signed-in user (default). Conflicts with `--public` and `--signed`. |
+| `--public` | — | `false` | Allow any visitor without a session. Conflicts with `--private` and `--signed`. |
+| `--signed <SECONDS>` | — | — | Mint a signed link expiring after `<SECONDS>` (positive integer). Conflicts with `--public` and `--private`. |
+| `--grant <PLUGIN=JSON>` | — | — | Repeatable plugin capability grant in `plugin=json` format. |
+| `--server <URL>` | `TWENTY_SERVER` | `http://127.0.0.1:8787` | Target `twenty` server base URL. |
+| `--token <TOKEN>` | `TWENTY_TOKEN` | *(required)* | Bearer publish token. |
+| `--json` | — | `false` | Print the full JSON publish response to `stdout`. |

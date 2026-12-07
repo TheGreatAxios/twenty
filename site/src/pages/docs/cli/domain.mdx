@@ -1,0 +1,102 @@
+---
+title: twenty domain
+description: Bind, verify, list, and remove custom domains for twenty apps from the CLI.
+---
+
+# `twenty domain`
+
+`twenty domain` manages custom domain bindings for pushed apps. Each domain requires DNS `TXT` ownership proof before the server routes traffic to the target slug.
+
+:::terminal
+
+```bash
+twenty domain add notes notes.example.com
+```
+
+```txt
+Domain notes.example.com bound to 'notes' (pending verification).
+Add this DNS TXT record:
+  _twenty.notes.example.com TXT "twenty-verify=9f86d081884c7d659a2feaa0c55ad015"
+Then run:
+  twenty domain verify notes.example.com
+```
+
+:::
+
+- Four subcommands: `add`, `verify`, `list`, and `remove`.
+- DNS ownership proof: `add` prints the exact `_twenty.<domain>` `TXT` record to publish before calling `verify`.
+- Shared auth flags: every subcommand accepts `--server` (`TWENTY_SERVER`) and `--token` (`TWENTY_TOKEN`).
+
+## `twenty domain add`
+
+Create a pending binding between an existing app slug and a custom hostname, then print the DNS `TXT` setup instructions.
+
+```bash
+twenty domain add <slug> <domain> [--server <url>] [--token <token>]
+```
+
+Pending claims expire after `3600` seconds (1 hour) if not verified.
+
+## `twenty domain verify`
+
+Check DNS for the `_twenty.<domain>` `TXT` record and activate routing once the record matches.
+
+:::terminal
+
+```bash
+twenty domain verify notes.example.com
+```
+
+```txt
+verified: notes.example.com -> notes
+```
+
+:::
+
+## `twenty domain list`
+
+List every custom domain bound to a slug along with its current status (`pending` or `verified`).
+
+:::terminal
+
+```bash
+twenty domain list notes
+```
+
+```txt
+notes.example.com	verified
+```
+
+:::
+
+## `twenty domain remove`
+
+Delete a custom domain binding and stop routing requests for that hostname.
+
+:::terminal
+
+```bash
+twenty domain remove notes.example.com
+```
+
+```txt
+Removed custom domain 'notes.example.com'.
+```
+
+:::
+
+## Subcommands and options
+
+| Subcommand | Arguments | Endpoint | Description |
+| --- | --- | --- | --- |
+| `add` | `<slug> <domain>` | `POST /api/docs/{slug}/domains` | Request a domain binding and print DNS `TXT` instructions. |
+| `verify` | `<domain>` | `POST /api/domains/{domain}/verify` | Verify DNS `TXT` ownership for a pending domain. |
+| `list` | `<slug>` | `GET /api/docs/{slug}/domains` | List all domain bindings for an app slug. |
+| `remove` | `<domain>` | `DELETE /api/domains/{domain}` | Remove a domain binding. |
+
+Every subcommand accepts the following connection options:
+
+| Flag | Env var | Default | Description |
+| --- | --- | --- | --- |
+| `--server <URL>` | `TWENTY_SERVER` | `http://127.0.0.1:8787` | Target `twenty` server base URL. |
+| `--token <TOKEN>` | `TWENTY_TOKEN` | *(required)* | Bearer publish token. |
