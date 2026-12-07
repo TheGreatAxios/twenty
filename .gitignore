@@ -8,6 +8,7 @@ crates/twenty-worker/build
 .env
 .env.*
 .dev.vars
+wrangler.local.toml
 *.db
 *.db-shm
 *.db-wal

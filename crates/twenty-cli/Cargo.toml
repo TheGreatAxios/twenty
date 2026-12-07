@@ -2,6 +2,10 @@
 name = "twenty-cli"
 version = "0.1.0"
 description = "CLI server, native adapters, and publisher for twenty"
+homepage = "https://twenty.sh"
+readme = "../../README.md"
+keywords = ["self-hosted", "static-site", "cli", "server", "hosting"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -29,7 +33,7 @@ serde_json = "1"
 sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "macros"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
-twenty-core = { path = "../twenty-core" }
+twenty-core = { version = "0.1.0", path = "../twenty-core" }
 
 [dev-dependencies]
 tempfile = "3"
