@@ -1,14 +1,19 @@
 #![allow(clippy::expect_used)]
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
-use twenty_cli::cli::{ClientArgs, DbKind, PushArgs, ServeArgs, StorageKind, DEFAULT_S3_REGION};
+use twenty_cli::cli::{ClientArgs, DevArgs, PushArgs};
 use twenty_cli::push::push_artifact;
-use twenty_cli::serve::build_app;
-use twenty_core::{SecretString, Slug, GRANTED_CSP, STRICT_CSP};
+use twenty_core::{
+    build_router, BearerAuth, DbPlugin, HttpOptions, InMemoryBlobStore, InMemoryKvStore,
+    InMemoryMetaStore, SecretString, SecurityHeadersPlugin, ServiceConfig, Slug, SystemClock,
+    Twenty, GRANTED_CSP, STRICT_CSP,
+};
 
 const TEST_SIGNING_SECRET: &str = "cli-test-signing-secret-32-bytes";
 const TEST_TOKEN: &str = "cli-test-publish-token";
@@ -24,39 +29,28 @@ fn test_client(server_url: &str) -> ClientArgs {
     }
 }
 
-async fn spawn_test_server(data_dir: &std::path::Path) -> (String, tokio::task::JoinHandle<()>) {
+async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     let server_url = format!("http://{addr}");
 
-    let args = ServeArgs {
-        addr: addr.to_string(),
-        base_domain: "localhost".to_string(),
-        base_url: server_url.clone(),
-        data_dir: data_dir.to_path_buf(),
-        storage: StorageKind::Local,
-        db: DbKind::Sqlite,
-        token: Some(secret(&format!("  {TEST_TOKEN}  "))),
-        dev_token: false,
-        signing_secret: Some(secret(&format!("  {TEST_SIGNING_SECRET}  "))),
-        admins: vec!["alice@example.test".to_string()],
-        s3_endpoint: None,
-        s3_bucket: None,
-        s3_region: DEFAULT_S3_REGION.to_string(),
-        s3_access_key_id: None,
-        s3_secret_access_key: None,
-        s3_prefix: None,
-        mailer_url: None,
-        mailer_token: None,
-        mailer_from: None,
-        domain_allow_secret: None,
-    };
+    let config = ServiceConfig::new("localhost", secret(TEST_SIGNING_SECRET));
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let meta = Arc::new(InMemoryMetaStore::new());
+    let kv = Arc::new(InMemoryKvStore::new());
+    let auth = Arc::new(BearerAuth::new().with_token(secret(TEST_TOKEN), "cli-test-owner"));
+    let clock = Arc::new(SystemClock);
 
-    let built = build_app(&args).await.expect("build_app");
+    let service = Twenty::new(config, blobs, meta, auth, clock)
+        .expect("twenty service")
+        .with_plugin(Arc::new(SecurityHeadersPlugin::new()))
+        .with_plugin(Arc::new(DbPlugin::new(kv)));
+
+    let router = build_router(Arc::new(service), HttpOptions::new());
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, built.router).await;
+        let _ = axum::serve(listener, router).await;
     });
 
     (server_url, handle)
@@ -65,8 +59,7 @@ async fn spawn_test_server(data_dir: &std::path::Path) -> (String, tokio::task::
 #[tokio::test]
 async fn push_and_serve_public_private_signed_and_client_js() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let data_dir = tmp.path().join("data");
-    let (server_url, server_handle) = spawn_test_server(&data_dir).await;
+    let (server_url, server_handle) = spawn_test_server().await;
 
     let html_path = tmp.path().join("review.html");
     fs::write(&html_path, "<!doctype html><h1>CLI Proof</h1>").expect("write html");
@@ -307,37 +300,21 @@ async fn verify_directory_push(
 
 #[test]
 fn debug_redacts_secrets_in_cli_args() {
-    let serve_args = ServeArgs {
-        addr: "127.0.0.1:8787".to_string(),
-        base_domain: "localhost".to_string(),
-        base_url: "http://127.0.0.1:8787".to_string(),
-        data_dir: std::path::PathBuf::from("./.twenty-data"),
-        storage: StorageKind::Local,
-        db: DbKind::Sqlite,
-        token: Some(secret("super-secret-publish-token")),
-        dev_token: false,
-        signing_secret: Some(secret("super-secret-hmac-key")),
-        admins: vec![],
-        s3_endpoint: None,
-        s3_bucket: None,
-        s3_region: DEFAULT_S3_REGION.to_string(),
-        s3_access_key_id: None,
-        s3_secret_access_key: Some(secret("super-secret-s3-key")),
-        s3_prefix: None,
-        mailer_url: Some("https://mailer.example.test/send".to_string()),
-        mailer_token: Some(secret("super-secret-mailer-token")),
-        mailer_from: Some("noreply@example.test".to_string()),
-        domain_allow_secret: Some(secret("super-secret-domain-allow")),
+    let dev_args = DevArgs {
+        port: 8787,
+        config: PathBuf::from("deploy/cloudflare/wrangler.toml"),
+        persist_to: PathBuf::from(".twenty-data"),
+        token: "super-secret-dev-token".to_string(),
+        signing_secret: "super-secret-dev-hmac-key".to_string(),
+        admins: vec!["alice@example.test".to_string()],
     };
-    let serve_dbg = format!("{serve_args:?}");
-    assert!(!serve_dbg.contains("super-secret-publish-token"));
-    assert!(!serve_dbg.contains("super-secret-hmac-key"));
-    assert!(!serve_dbg.contains("super-secret-s3-key"));
-    assert!(!serve_dbg.contains("super-secret-mailer-token"));
-    assert!(!serve_dbg.contains("super-secret-domain-allow"));
+    let dev_dbg = format!("{dev_args:?}");
+    assert!(!dev_dbg.contains("super-secret-dev-token"));
+    assert!(!dev_dbg.contains("super-secret-dev-hmac-key"));
+    assert!(dev_dbg.contains("[REDACTED]"));
 
     let push_args = PushArgs {
-        path: std::path::PathBuf::from("index.html"),
+        path: PathBuf::from("index.html"),
         client: ClientArgs {
             server: "http://127.0.0.1:8787".to_string(),
             token: Some(secret("super-secret-push-token")),

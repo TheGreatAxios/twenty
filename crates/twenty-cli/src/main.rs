@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use twenty_cli::cli::Cli;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match twenty_cli::run(cli).await {
