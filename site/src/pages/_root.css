@@ -56,13 +56,20 @@ body:has([data-layout="blank"]) {
 }
 
 .twenty-landing h1 {
-  margin: 0 0 36px;
+  margin: 0 0 18px;
   max-width: 680px;
   font-family: var(--twenty-serif);
   font-size: clamp(44px, 7vw, 76px);
   font-weight: 400;
   letter-spacing: -0.025em;
   line-height: 1.05;
+}
+
+.twenty-sub {
+  margin: 0 0 36px;
+  font-family: var(--twenty-serif);
+  font-size: 18px;
+  color: light-dark(var(--twenty-muted), #a6a298);
 }
 
 .twenty-landing h1 em {

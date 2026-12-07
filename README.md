@@ -1,24 +1,24 @@
 # twenty.sh
 
-your own living web.
+AI-ready scratchpad. Inspired by Quick from Shopify.
 
 ## Quickstart
 
-Build the CLI and start a local server:
+Install the CLI and start a local server:
 
 ```bash
-cargo build -p twenty-cli
+cargo install twenty-cli
 
-./target/debug/twenty serve \
+twenty serve \
   --data-dir ./.twenty-data \
   --token dev-token \
   --signing-secret dev-signing-secret
 ```
 
-Push any HTML file or static build folder (`Astro`, `Vite`, `Next.js` static export):
+Push any HTML file or static build folder:
 
 ```bash
-./target/debug/twenty push ./index.html \
+twenty push ./index.html \
   --server http://127.0.0.1:8787 \
   --token dev-token \
   --slug my-app \
