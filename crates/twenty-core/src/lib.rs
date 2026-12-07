@@ -2,8 +2,10 @@
 
 //! Pure, runtime-agnostic core protocol, plugins, and HTTP router for `twenty`.
 
+pub mod auth;
 pub mod blob_domain;
 mod blob_json;
+pub mod blob_member;
 pub mod blob_meta;
 pub mod builtin;
 pub mod crypto;
@@ -16,7 +18,13 @@ pub mod traits;
 pub mod types;
 pub mod validate;
 
+pub use auth::{
+    AllowlistSessionAuth, ChainedAuth, ConsoleMailer, DynEmailAllowlist, EmailAllowlist,
+    MagicLinkConfig, MagicLinkManager, StaticAllowlist, DEFAULT_SESSION_TTL_SECS,
+    DEFAULT_TOKEN_TTL_SECS,
+};
 pub use blob_domain::BlobDomainStore;
+pub use blob_member::BlobMemberStore;
 pub use blob_meta::BlobMetaStore;
 #[cfg(not(target_arch = "wasm32"))]
 pub use builtin::SystemClock;

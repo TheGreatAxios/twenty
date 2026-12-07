@@ -260,6 +260,18 @@ impl BlobKey {
         Self(format!("_domains/{domain}.json"))
     }
 
+    pub fn member(email: &Email) -> Result<Self, Error> {
+        let raw_email = email.as_str();
+        if raw_email.contains('/') || raw_email.contains('\\') {
+            return Err(Error::InvalidInput(
+                "email address contains unsupported path separator".to_string(),
+            ));
+        }
+        let raw = format!("_sys/members/{raw_email}.json");
+        validate_blob_key(&raw)?;
+        Ok(Self(raw))
+    }
+
     pub fn upload(slug: &Slug, path: &AssetPath) -> Self {
         Self(format!("_uploads/{slug}/{path}"))
     }
