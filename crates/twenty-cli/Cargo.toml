@@ -1,6 +1,6 @@
 [package]
 name = "twenty-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "CLI publisher and local workerd dev runner for twenty"
 homepage = "https://twenty.sh"
 readme = "../../README.md"
@@ -20,12 +20,16 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt"] }
-twenty-core = { version = "0.2.0", path = "../twenty-core" }
+sha2 = "0.10"
+squelch = "0.1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+twenty-core = { version = "0.3.0", path = "../twenty-core" }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

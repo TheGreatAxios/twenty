@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::process::ExitCode;
 
 use serde_json::Value as JsonValue;
+use squelch::Squelch;
 use twenty_core::{
     validate_grant_policy, AssetPath, Clock, Error, PublishAsset, PublishRequest, PublishResponse,
     Slug, SystemClock, Visibility, DEFAULT_MAX_UPLOAD_BYTES, MAX_SLUG_LEN, MIN_SLUG_LEN,
@@ -10,21 +12,20 @@ use twenty_core::{
 
 use crate::cli::PushArgs;
 use crate::http_client::{decode_json_response, prepare_client};
+use crate::to_squelch_error;
 
 const MAX_DIR_DEPTH: usize = 32;
 
-/// Executes `twenty push`, writing machine-readable output to `stdout`.
-pub(crate) async fn run_push(args: PushArgs) -> Result<(), Error> {
-    let response = push_artifact(&args).await?;
-    if args.json {
-        let json_out = serde_json::to_string_pretty(&response)
-            .map_err(|err| Error::Storage(format!("failed to format JSON response: {err}")))?;
-        println!("{json_out}");
-    } else {
-        let live_url = response.signed_url.as_deref().unwrap_or(&response.url);
-        println!("{live_url}");
-    }
-    Ok(())
+/// Executes `twenty push`, emitting formatted output through `squelch`.
+pub(crate) async fn run_push(io: &Squelch, args: PushArgs) -> ExitCode {
+    let res = push_artifact(&args).await.map_err(to_squelch_error);
+    io.finish(res, |response| {
+        response
+            .signed_url
+            .as_deref()
+            .unwrap_or(&response.url)
+            .to_string()
+    })
 }
 
 /// Collects assets, builds a [`PublishRequest`], and sends it to `<server>/api/publish`.
@@ -46,7 +47,7 @@ pub async fn push_artifact(args: &PushArgs) -> Result<PublishResponse, Error> {
     let endpoint = format!("{server_base}/api/publish");
     let resp = client
         .post(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .json(&request_body)
         .send()
         .await
@@ -430,7 +431,7 @@ mod tests {
         let make_args = |public: bool, private: bool, signed: Option<i64>| PushArgs {
             path: PathBuf::from("index.html"),
             client: ClientArgs {
-                server: "http://127.0.0.1:8787".to_string(),
+                server: Some("http://127.0.0.1:8787".to_string()),
                 token: None,
             },
             slug: None,
@@ -438,7 +439,6 @@ mod tests {
             private,
             signed,
             grants: Vec::new(),
-            json: false,
         };
 
         assert_eq!(

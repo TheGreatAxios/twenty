@@ -56,6 +56,11 @@ impl MemberStore for BlobMemberStore {
         Ok(existed)
     }
 
+    async fn get_member(&self, email: &Email) -> Result<Option<MemberRecord>, Error> {
+        let key = BlobKey::member(email)?;
+        get_json(&self.blobs, &key, MEMBER_LABEL).await
+    }
+
     async fn list_members(&self) -> Result<Vec<MemberRecord>, Error> {
         let mut results: Vec<MemberRecord> =
             list_json(&self.blobs, MEMBER_PREFIX, MEMBER_LABEL).await?;
@@ -64,9 +69,7 @@ impl MemberStore for BlobMemberStore {
     }
 
     async fn is_member(&self, email: &Email) -> Result<bool, Error> {
-        let key = BlobKey::member(email)?;
-        let record: Option<MemberRecord> = get_json(&self.blobs, &key, MEMBER_LABEL).await?;
-        Ok(record.is_some())
+        Ok(self.get_member(email).await?.is_some())
     }
 }
 

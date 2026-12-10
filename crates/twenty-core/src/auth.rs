@@ -11,8 +11,9 @@ use sha2::Sha256;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::SystemClock;
 use crate::{
-    Auth, BlobMemberStore, DynAuth, DynClock, Email, Error, InMemoryMemberStore, MagicLinkHandler,
-    Mailer, MemberStore, Principal, SecretString, SESSION_COOKIE_NAME,
+    hash_api_token, Auth, BlobMemberStore, DynAuth, DynClock, DynTokenStore, Email, Error,
+    InMemoryMemberStore, MagicLinkHandler, Mailer, MemberStore, Principal, SecretString,
+    SESSION_COOKIE_NAME,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -137,6 +138,76 @@ impl Auth for ChainedAuth {
     }
 }
 
+/// Bearer token authenticator backed by a [`crate::TokenStore`] storing only HMAC-SHA256 hashes.
+#[derive(Debug)]
+pub struct TokenStoreAuth {
+    signing_secret: SecretString,
+    store: DynTokenStore,
+    clock: DynClock,
+}
+
+impl TokenStoreAuth {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(signing_secret: SecretString, store: DynTokenStore) -> Self {
+        Self::new_with_clock(signing_secret, store, Arc::new(SystemClock))
+    }
+
+    pub fn new_with_clock(
+        signing_secret: SecretString,
+        store: DynTokenStore,
+        clock: DynClock,
+    ) -> Self {
+        Self {
+            signing_secret,
+            store,
+            clock,
+        }
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: DynClock) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl Auth for TokenStoreAuth {
+    async fn identify(&self, headers: &[(String, String)]) -> Result<Option<Principal>, Error> {
+        let Some((_, value)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        else {
+            return Ok(None);
+        };
+        let Some((scheme, rest)) = value.split_once(' ') else {
+            return Ok(None);
+        };
+        let candidate = rest.trim();
+        if !scheme.eq_ignore_ascii_case("bearer") || candidate.is_empty() {
+            return Ok(None);
+        }
+
+        let token_hash = hash_api_token(&self.signing_secret, candidate)?;
+        let Some(record) = self.store.lookup_token_by_hash(&token_hash).await? else {
+            return Ok(None);
+        };
+        if record.revoked_at.is_some() {
+            return Ok(None);
+        }
+        let now = self.clock.now_unix();
+        if record.expires_at.is_some_and(|exp| exp <= now) {
+            return Ok(None);
+        }
+
+        Ok(Some(Principal::with_scopes(
+            record.principal,
+            record.scopes,
+        )))
+    }
+}
+
 /// Cookie-based session authenticator verifying constant-time HMAC-SHA256 signed cookies
 /// against an [`EmailAllowlist`].
 #[derive(Debug)]
@@ -191,9 +262,7 @@ impl AllowlistSessionAuth {
             return Ok(None);
         }
 
-        Ok(Some(Principal {
-            id: payload.email.into(),
-        }))
+        Ok(Some(Principal::new(payload.email)))
     }
 }
 
@@ -369,12 +438,7 @@ impl<M: Mailer> MagicLinkManager<M> {
             session_exp,
         )?;
 
-        Ok((
-            Principal {
-                id: payload.email.into(),
-            },
-            cookie_value,
-        ))
+        Ok((Principal::new(payload.email), cookie_value))
     }
 }
 
@@ -584,9 +648,7 @@ mod tests {
         )];
         assert_eq!(
             session_auth.identify(&valid_headers).await.expect("id"),
-            Some(Principal {
-                id: "alice@example.com".to_string(),
-            })
+            Some(Principal::new("alice@example.com"))
         );
 
         let expired_auth = AllowlistSessionAuth::new(signing_secret, Arc::clone(&allowlist))
@@ -605,9 +667,7 @@ mod tests {
                 .identify(&valid_headers)
                 .await
                 .expect("chained cookie"),
-            Some(Principal {
-                id: "alice@example.com".to_string(),
-            })
+            Some(Principal::new("alice@example.com"))
         );
         let bearer_headers = vec![("authorization".to_string(), "Bearer api-token".to_string())];
         assert_eq!(
@@ -615,9 +675,7 @@ mod tests {
                 .identify(&bearer_headers)
                 .await
                 .expect("chained bearer"),
-            Some(Principal {
-                id: "bot@example.com".to_string(),
-            })
+            Some(Principal::new("bot@example.com"))
         );
     }
 
@@ -711,5 +769,62 @@ mod tests {
                 Err(Error::InvalidConfig(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn token_store_auth_verifies_revokes_and_expires() {
+        use crate::{generate_api_token, InMemoryTokenStore, TokenRecord, TokenStore};
+
+        let signing_secret = secret("test-signing-secret-32-bytes-long");
+        let store = Arc::new(InMemoryTokenStore::new());
+        let clock = Arc::new(FixedClock::new(1_700_000_000));
+        let raw_token = generate_api_token().expect("gen token");
+        let token_hash = hash_api_token(&signing_secret, &raw_token).expect("hash");
+
+        store
+            .create_token(
+                &token_hash,
+                &TokenRecord {
+                    id: "tok_1".to_string(),
+                    name: "cli".to_string(),
+                    principal: "alice@example.com".to_string(),
+                    scopes: vec!["demo".to_string()],
+                    created_at: 1_700_000_000,
+                    expires_at: Some(1_700_003_600),
+                    revoked_at: None,
+                },
+            )
+            .await
+            .expect("create");
+
+        let auth = TokenStoreAuth::new_with_clock(
+            signing_secret,
+            Arc::clone(&store) as DynTokenStore,
+            Arc::clone(&clock) as DynClock,
+        );
+        let headers = vec![("Authorization".to_string(), format!("Bearer {raw_token}"))];
+
+        assert_eq!(
+            auth.identify(&headers).await.expect("identify"),
+            Some(Principal::with_scopes(
+                "alice@example.com",
+                vec!["demo".to_string()]
+            ))
+        );
+
+        let wrong_headers = vec![("Authorization".to_string(), "Bearer tw_wrong".to_string())];
+        assert_eq!(auth.identify(&wrong_headers).await.expect("wrong"), None);
+
+        // Expires at exact boundary
+        clock.set(1_700_003_600);
+        assert_eq!(auth.identify(&headers).await.expect("expired"), None);
+
+        // Back before expiry, then revoke
+        clock.set(1_700_000_100);
+        assert!(store
+            .revoke_token("tok_1", 1_700_000_100)
+            .await
+            .expect("revoke"));
+        assert_eq!(auth.identify(&headers).await.expect("revoked"), None);
     }
 }

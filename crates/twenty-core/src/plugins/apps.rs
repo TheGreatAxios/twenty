@@ -1,8 +1,9 @@
 use std::fmt;
 
+use crate::service::can_access_private_artifact;
 use crate::{
-    validate_slug, Artifact, DynKvStore, DynMetaStore, Error, Plugin, PluginContext,
-    PublishRequest, Slug, Visibility,
+    validate_slug, Artifact, DynKvStore, DynMemberStore, DynMetaStore, Email, Error, Plugin,
+    PluginContext, PublishRequest, Slug, Visibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
@@ -18,6 +19,8 @@ pub struct AppsPlugin {
     meta: DynMetaStore,
     kv: DynKvStore,
     base_domain: String,
+    members: Option<DynMemberStore>,
+    admins: Vec<Email>,
 }
 
 impl fmt::Debug for AppsPlugin {
@@ -34,7 +37,40 @@ impl AppsPlugin {
             meta,
             kv,
             base_domain: base_domain.into().trim().trim_end_matches('.').to_string(),
+            members: None,
+            admins: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_members(mut self, members: DynMemberStore, admins: Vec<Email>) -> Self {
+        self.members = Some(members);
+        self.admins = admins;
+        self
+    }
+
+    async fn is_visible(&self, artifact: &Artifact, ctx: &PluginContext) -> Result<bool, Error> {
+        if artifact.visibility == Visibility::Public {
+            return Ok(true);
+        }
+        if ctx.owner != artifact.owner {
+            return Ok(false);
+        }
+        if is_owner(ctx)
+            && ctx
+                .principal
+                .as_ref()
+                .is_some_and(|principal| principal.allows_scope(artifact.slug.as_str()))
+        {
+            return Ok(true);
+        }
+        if artifact.visibility != Visibility::Private {
+            return Ok(false);
+        }
+        let (Some(store), Some(principal)) = (&self.members, &ctx.principal) else {
+            return Ok(false);
+        };
+        can_access_private_artifact(artifact, principal, &self.admins, Some(store)).await
     }
 
     async fn resolve_exported_collection(
@@ -53,12 +89,10 @@ impl AppsPlugin {
             )));
         }
 
-        let artifact = self
-            .meta
-            .get(&slug)
-            .await?
-            .filter(|art| is_visible(art, ctx))
-            .ok_or_else(|| Error::NotFound(format!("app '{slug}' not found")))?;
+        let artifact = match self.meta.get(&slug).await? {
+            Some(art) if self.is_visible(&art, ctx).await? => art,
+            _ => return Err(Error::NotFound(format!("app '{slug}' not found"))),
+        };
 
         let export_entry = exported_collection_entry(&artifact, collection).ok_or_else(|| {
             Error::Forbidden(format!(
@@ -195,10 +229,6 @@ struct AppSummary {
     exports: JsonMap<String, JsonValue>,
 }
 
-fn is_visible(artifact: &Artifact, ctx: &PluginContext) -> bool {
-    artifact.visibility == Visibility::Public || (ctx.owner == artifact.owner && is_owner(ctx))
-}
-
 fn visibility_label(visibility: &Visibility) -> &'static str {
     match visibility {
         Visibility::Public => "public",
@@ -326,19 +356,22 @@ impl Plugin for AppsPlugin {
                 validate_empty_body(body)?;
                 let allow_list = AllowList::from_policy(&ctx.grant_policy)?;
                 let artifacts = self.meta.list(None).await?;
-                let apps: Vec<AppSummary> = artifacts
-                    .into_iter()
-                    .filter(|artifact| {
-                        is_visible(artifact, &ctx) && allow_list.allows(artifact.slug.as_str())
-                    })
-                    .map(|artifact| AppSummary {
+                let mut apps = Vec::new();
+                for artifact in artifacts {
+                    if !allow_list.allows(artifact.slug.as_str()) {
+                        continue;
+                    }
+                    if !self.is_visible(&artifact, &ctx).await? {
+                        continue;
+                    }
+                    apps.push(AppSummary {
                         url: format!("https://{}.{}", artifact.slug.as_str(), self.base_domain),
                         visibility: visibility_label(&artifact.visibility),
                         created_at: artifact.created_at,
                         exports: extract_db_exports(&artifact),
                         slug: artifact.slug.as_str().to_string(),
-                    })
-                    .collect();
+                    });
+                }
                 encode_json_response(&json!({ "apps": apps }))
             }
             "get" => self.handle_get(&ctx, body).await,
@@ -367,7 +400,7 @@ mod tests {
         PluginContext {
             slug: Slug::try_from(slug).expect("slug"),
             owner: owner.to_string(),
-            principal: principal.map(|id| Principal { id: id.to_string() }),
+            principal: principal.map(Principal::new),
             caller: CallerKind::Viewer,
             grant_policy: policy,
         }
@@ -881,5 +914,66 @@ mod tests {
                 .status_code(),
             403
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_token_cannot_access_other_owned_apps() {
+        let (store, meta, plugin) = setup_plugin();
+        let db_grant = json!({ "exports": { "secrets": { "schema": {} } } });
+        seed_app(
+            &meta,
+            "slug-a",
+            "alice@example.com",
+            Visibility::Private,
+            db_grant.clone(),
+            1001,
+        )
+        .await;
+        seed_app(
+            &meta,
+            "slug-b",
+            "alice@example.com",
+            Visibility::Private,
+            db_grant,
+            1002,
+        )
+        .await;
+        store
+            .kv_set("slug-b", "secrets/k1", &json!({ "pin": 99 }))
+            .await
+            .expect("kv");
+
+        let scoped_ctx = PluginContext {
+            slug: Slug::try_from("slug-a").expect("slug"),
+            owner: "alice@example.com".to_string(),
+            principal: Some(Principal::with_scopes(
+                "alice@example.com",
+                vec!["slug-a".to_string()],
+            )),
+            caller: CallerKind::Viewer,
+            grant_policy: json!({ "slugs": ["*"] }),
+        };
+
+        let list_bytes = plugin
+            .handle(scoped_ctx.clone(), "list", b"{}")
+            .await
+            .expect("list");
+        let list_json: JsonValue = serde_json::from_slice(&list_bytes).expect("json");
+        let slugs: Vec<&str> = list_json
+            .get("apps")
+            .and_then(JsonValue::as_array)
+            .expect("apps")
+            .iter()
+            .filter_map(|app| app.get("slug").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(slugs, vec!["slug-a"]);
+
+        let get_b = serde_json::to_vec(&json!({ "slug": "slug-b", "collection": "secrets" }))
+            .expect("body");
+        let err = plugin
+            .handle(scoped_ctx, "get", &get_b)
+            .await
+            .expect_err("token scoped to slug-a must not read slug-b");
+        assert_eq!(err.status_code(), 404);
     }
 }

@@ -5,8 +5,8 @@ use crate::traits::Plugin;
 use crate::types::{Artifact, Error, PublishRequest, Visibility};
 use crate::validate::{is_valid_dns_label, MAX_DOMAIN_LEN};
 
-pub const STRICT_CSP: &str = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
-pub const GRANTED_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+pub const STRICT_CSP: &str = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'";
+pub const GRANTED_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'";
 
 const IMMUTABLE_CACHE_THRESHOLD_SECONDS: u32 = 86_400;
 const MAX_CACHE_MAX_AGE_SECONDS: u32 = 31_536_000;
@@ -478,7 +478,7 @@ mod tests {
             "style-src 'self' 'unsafe-inline' https://kit.twenty.sh http://kit.localhost:8787"
         ));
         assert!(csp.contains("connect-src 'self' https://kit.twenty.sh http://kit.localhost:8787"));
-        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("frame-ancestors 'self'"));
         assert!(csp.contains("base-uri 'none'"));
 
         let mut pre_existing = vec![(

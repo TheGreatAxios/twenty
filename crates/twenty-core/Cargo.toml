@@ -1,6 +1,6 @@
 [package]
 name = "twenty-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pure, runtime-agnostic core protocol, plugins, and HTTP router for twenty"
 homepage = "https://twenty.sh"
 readme = "../../README.md"

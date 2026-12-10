@@ -4,8 +4,8 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::types::{
-    Artifact, DomainBinding, Error, KvWriteOutcome, MemberRecord, PluginContext, Principal,
-    PublishRequest,
+    Artifact, DomainBinding, Error, KvWriteOutcome, MemberRecord, OAuthCodeRecord, PluginContext,
+    Principal, PublishRequest, TokenRecord,
 };
 use crate::validate::{BlobKey, Domain, Email, Slug};
 
@@ -89,8 +89,29 @@ pub trait MemberStore {
         created_at: i64,
     ) -> Result<(), Error>;
     async fn remove_member(&self, email: &Email) -> Result<bool, Error>;
+    async fn get_member(&self, email: &Email) -> Result<Option<MemberRecord>, Error>;
     async fn list_members(&self) -> Result<Vec<MemberRecord>, Error>;
     async fn is_member(&self, email: &Email) -> Result<bool, Error>;
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait TokenStore: fmt::Debug {
+    async fn create_token(&self, token_hash: &str, record: &TokenRecord) -> Result<(), Error>;
+    async fn lookup_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, Error>;
+    async fn list_tokens(&self) -> Result<Vec<TokenRecord>, Error>;
+    async fn revoke_token(&self, id: &str, revoked_at: i64) -> Result<bool, Error>;
+    async fn revoke_tokens_for_principal(
+        &self,
+        principal_email: &str,
+        revoked_at: i64,
+    ) -> Result<u64, Error>;
+    async fn put_oauth_code(&self, code: &OAuthCodeRecord) -> Result<(), Error>;
+    async fn consume_oauth_code(
+        &self,
+        code_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<OAuthCodeRecord>, Error>;
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -160,4 +181,5 @@ dyn_alias!(
     DynDomainVerifier => DomainVerifier,
     DynKvStore => KvStore,
     DynMemberStore => MemberStore,
+    DynTokenStore => TokenStore,
 );

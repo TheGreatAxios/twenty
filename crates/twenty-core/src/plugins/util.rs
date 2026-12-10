@@ -11,9 +11,9 @@ const MAX_POLICY_MIB: u32 = 1024;
 pub(crate) struct EmptyRequest {}
 
 pub(crate) fn is_owner(ctx: &PluginContext) -> bool {
-    ctx.principal
-        .as_ref()
-        .is_some_and(|principal| principal.id == ctx.owner)
+    ctx.principal.as_ref().is_some_and(|principal| {
+        principal.id == ctx.owner && principal.allows_scope(ctx.slug.as_str())
+    })
 }
 
 pub(crate) async fn delete_blob_prefix(blobs: &DynBlobStore, prefix: &str) -> Result<(), Error> {

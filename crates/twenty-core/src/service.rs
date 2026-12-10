@@ -4,21 +4,82 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value as JsonValue;
 
-use crate::crypto::{generate_domain_challenge_token, sign_slug, verify_signed_query};
+use crate::crypto::{
+    generate_api_token, generate_domain_challenge_token, generate_oauth_code, generate_token_id,
+    hash_api_token, hash_oauth_code, sign_slug, verify_pkce_s256, verify_signed_query,
+};
+use crate::plugins::{list_collection_items, validate_identifier, CollectionItem};
 use crate::traits::{
-    DynAuth, DynBlobStore, DynClock, DynDomainStore, DynDomainVerifier, DynMetaStore, DynPlugin,
+    DynAuth, DynBlobStore, DynClock, DynDomainStore, DynDomainVerifier, DynKvStore, DynMemberStore,
+    DynMetaStore, DynPlugin, DynTokenStore,
 };
 use crate::types::{
-    Artifact, CallerKind, DomainBinding, DomainStatus, Error, PluginCall, PluginContext, Principal,
-    PublishRequest, PublishResponse, ServeResponse, ServiceConfig, SignedQuery, Visibility,
+    Artifact, CallerKind, DomainBinding, DomainStatus, Error, MemberRecord, MintedToken,
+    OAuthCodeRecord, OAuthTokenResponse, PluginCall, PluginContext, Principal, PrincipalInfo,
+    PublishRequest, PublishResponse, ServeResponse, ServiceConfig, SignedLinkResponse, SignedQuery,
+    TokenRecord, Visibility,
 };
 use crate::validate::{
-    grant_allows, validate_base_domain, validate_content_type, validate_grant_policy, AssetPath,
-    BlobKey, Domain, Slug,
+    grant_allows, validate_base_domain, validate_content_type, validate_grant_policy,
+    validate_slug, AssetPath, BlobKey, Domain, Email, Slug,
 };
 
-const PENDING_DOMAIN_TTL_SECS: i64 = 3_600;
+pub const DEFAULT_OAUTH_TOKEN_TTL_SECS: i64 = 90 * 24 * 60 * 60;
+pub const DEFAULT_SIGNED_LINK_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+pub const MAX_SIGNED_LINK_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+pub const OAUTH_CODE_TTL_SECS: i64 = 60;
+const MAX_ADMIN_DB_VALUE_BYTES: usize = 1_048_576;
 const MAX_PLUGIN_METHOD_LEN: usize = 64;
+const MAX_TOKEN_NAME_LEN: usize = 128;
+const PENDING_DOMAIN_TTL_SECS: i64 = 3_600;
+
+pub(crate) async fn can_access_private_artifact(
+    artifact: &Artifact,
+    principal: &Principal,
+    admins: &[Email],
+    members: Option<&DynMemberStore>,
+) -> Result<bool, Error> {
+    if !principal.allows_scope(artifact.slug.as_str()) {
+        return Ok(false);
+    }
+    if artifact.owner == principal.id {
+        return Ok(true);
+    }
+    let normalized = principal.id.trim().to_ascii_lowercase();
+    if admins.iter().any(|admin| admin.as_str() == normalized) {
+        return Ok(true);
+    }
+    let Some(store) = members else {
+        return Ok(true);
+    };
+    let Ok(email) = Email::try_from(principal.id.as_str()) else {
+        return Ok(false);
+    };
+    let Some(record) = store.get_member(&email).await? else {
+        return Ok(false);
+    };
+    Ok(record.allows_slug(artifact.slug.as_str()))
+}
+
+fn validate_token_scopes(scopes: &[String]) -> Result<Vec<String>, Error> {
+    if scopes.is_empty() {
+        return Err(Error::InvalidInput(
+            "token scopes must not be empty".to_string(),
+        ));
+    }
+    let mut validated = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let trimmed = scope.trim();
+        if trimmed != "*" && trimmed != "admin" {
+            validate_slug(trimmed)?;
+        }
+        let normalized = trimmed.to_string();
+        if !validated.contains(&normalized) {
+            validated.push(normalized);
+        }
+    }
+    Ok(validated)
+}
 
 pub struct Twenty {
     config: ServiceConfig,
@@ -28,6 +89,10 @@ pub struct Twenty {
     clock: DynClock,
     plugins: Vec<DynPlugin>,
     domains: Option<(DynDomainStore, DynDomainVerifier)>,
+    kv: Option<DynKvStore>,
+    members: Option<DynMemberStore>,
+    tokens: Option<DynTokenStore>,
+    admins: Vec<Email>,
     domain_nonce: AtomicU64,
 }
 
@@ -50,6 +115,9 @@ impl Twenty {
         clock: DynClock,
     ) -> Result<Self, Error> {
         config.base_domain = validate_base_domain(&config.base_domain)?;
+        if let Some(root_host) = config.root_host {
+            config.root_host = Some(validate_base_domain(&root_host)?);
+        }
         Ok(Self {
             config,
             blobs,
@@ -58,6 +126,10 @@ impl Twenty {
             clock,
             plugins: Vec::new(),
             domains: None,
+            kv: None,
+            members: None,
+            tokens: None,
+            admins: Vec::new(),
             domain_nonce: AtomicU64::new(0),
         })
     }
@@ -65,6 +137,25 @@ impl Twenty {
     #[must_use]
     pub fn with_domains(mut self, store: DynDomainStore, verifier: DynDomainVerifier) -> Self {
         self.domains = Some((store, verifier));
+        self
+    }
+
+    #[must_use]
+    pub fn with_kv(mut self, kv: DynKvStore) -> Self {
+        self.kv = Some(kv);
+        self
+    }
+
+    #[must_use]
+    pub fn with_members(mut self, members: DynMemberStore, admins: Vec<Email>) -> Self {
+        self.members = Some(members);
+        self.admins = admins;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: DynTokenStore) -> Self {
+        self.tokens = Some(tokens);
         self
     }
 
@@ -115,6 +206,11 @@ impl Twenty {
         principal: &Principal,
         forbidden_msg: &str,
     ) -> Result<Artifact, Error> {
+        if !principal.allows_scope(slug.as_str()) {
+            return Err(Error::Forbidden(format!(
+                "token scope does not allow accessing '{slug}'"
+            )));
+        }
         let artifact = self.load_artifact(slug).await?;
         if artifact.owner != principal.id {
             return Err(Error::Forbidden(forbidden_msg.to_string()));
@@ -190,20 +286,43 @@ impl Twenty {
                 let principal = self.auth.identify(headers).await?.ok_or_else(|| {
                     Error::Unauthorized("authentication required for private artifact".to_string())
                 })?;
+                if !can_access_private_artifact(
+                    artifact,
+                    &principal,
+                    &self.admins,
+                    self.members.as_ref(),
+                )
+                .await?
+                {
+                    return Err(Error::Forbidden(format!(
+                        "principal '{}' does not have access to private artifact '{}'",
+                        principal.id, artifact.slug
+                    )));
+                }
                 Ok(Some(principal))
             }
             Visibility::Signed { expires_at } => {
-                let query = signed_query.ok_or_else(|| {
-                    Error::Unauthorized("signed link query parameters required".to_string())
-                })?;
-                verify_signed_query(
-                    &self.config.signing_secret,
-                    &artifact.slug,
-                    expires_at,
-                    query,
-                    now_unix,
-                )?;
-                self.auth.identify(headers).await
+                if let Some(query) = signed_query {
+                    verify_signed_query(
+                        &self.config.signing_secret,
+                        &artifact.slug,
+                        expires_at,
+                        query,
+                        now_unix,
+                    )?;
+                    return self.auth.identify(headers).await;
+                }
+                if let Some(principal) = self.auth.identify(headers).await? {
+                    if (artifact.owner == principal.id
+                        && principal.allows_scope(artifact.slug.as_str()))
+                        || self.is_admin_principal(&principal)
+                    {
+                        return Ok(Some(principal));
+                    }
+                }
+                Err(Error::Unauthorized(
+                    "signed link query parameters required".to_string(),
+                ))
             }
         }
     }
@@ -215,6 +334,12 @@ impl Twenty {
     ) -> Result<PublishResponse, Error> {
         let now_unix = self.clock.now_unix();
         let principal = self.require_principal(headers, "publish").await?;
+        if !principal.allows_scope(req.slug.as_str()) {
+            return Err(Error::Forbidden(format!(
+                "token scope does not allow publishing '{}'",
+                req.slug
+            )));
+        }
 
         self.validate_publish_request(&req, now_unix)?;
 
@@ -461,9 +586,441 @@ impl Twenty {
         plugin.handle(ctx, call.method, call.body).await
     }
 
+    fn is_admin_principal(&self, principal: &Principal) -> bool {
+        if !principal.allows_admin() {
+            return false;
+        }
+        let normalized = principal.id.trim().to_ascii_lowercase();
+        if self.admins.iter().any(|admin| admin.as_str() == normalized) {
+            return true;
+        }
+        self.admins.is_empty()
+            && (self.members.is_none() || Email::try_from(principal.id.as_str()).is_err())
+    }
+
+    async fn require_admin(
+        &self,
+        headers: &[(String, String)],
+        action: &str,
+    ) -> Result<Principal, Error> {
+        let principal = self.require_principal(headers, action).await?;
+        if !self.is_admin_principal(&principal) {
+            return Err(Error::Forbidden(format!(
+                "admin access required to {action}"
+            )));
+        }
+        Ok(principal)
+    }
+
+    fn require_members(&self) -> Result<&DynMemberStore, Error> {
+        self.members.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("member store is not configured on this host".to_string())
+        })
+    }
+
+    fn require_tokens(&self) -> Result<&DynTokenStore, Error> {
+        self.tokens.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("token store is not configured on this host".to_string())
+        })
+    }
+
+    pub async fn identify_principal(
+        &self,
+        headers: &[(String, String)],
+    ) -> Result<Option<Principal>, Error> {
+        self.auth.identify(headers).await
+    }
+
+    async fn resolve_scopes_for_principal(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<String>, Error> {
+        if let Some(scopes) = &principal.scopes {
+            return Ok(scopes.clone());
+        }
+        if self.is_admin_principal(principal) {
+            return Ok(vec!["*".to_string()]);
+        }
+        if let Some(store) = &self.members {
+            if let Ok(email) = Email::try_from(principal.id.as_str()) {
+                return Ok(store
+                    .get_member(&email)
+                    .await?
+                    .map(|record| record.scopes)
+                    .unwrap_or_default());
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub async fn me(&self, headers: &[(String, String)]) -> Result<PrincipalInfo, Error> {
+        let principal = self.require_principal(headers, "read session").await?;
+        let is_admin = self.is_admin_principal(&principal);
+        let scopes = self.resolve_scopes_for_principal(&principal).await?;
+        Ok(PrincipalInfo {
+            principal: principal.id,
+            is_admin,
+            scopes,
+        })
+    }
+
     pub async fn list(&self, headers: &[(String, String)]) -> Result<Vec<Artifact>, Error> {
         let principal = self.require_principal(headers, "list").await?;
-        self.meta.list(Some(&principal.id)).await
+        if self.is_admin_principal(&principal) {
+            if self.admins.is_empty() {
+                return self.meta.list(Some(&principal.id)).await;
+            }
+            return self.meta.list(None).await;
+        }
+        let all = self.meta.list(None).await?;
+        let mut visible = Vec::new();
+        for artifact in all {
+            let allowed = match artifact.visibility {
+                Visibility::Public => true,
+                Visibility::Private => {
+                    can_access_private_artifact(
+                        &artifact,
+                        &principal,
+                        &self.admins,
+                        self.members.as_ref(),
+                    )
+                    .await?
+                }
+                Visibility::Signed { .. } => {
+                    artifact.owner == principal.id && principal.allows_scope(artifact.slug.as_str())
+                }
+            };
+            if allowed {
+                visible.push(artifact);
+            }
+        }
+        Ok(visible)
+    }
+
+    pub(crate) async fn admin_list_collection(
+        &self,
+        headers: &[(String, String)],
+        slug: &Slug,
+        collection: &str,
+    ) -> Result<Vec<CollectionItem>, Error> {
+        self.require_admin(headers, "read collection").await?;
+        validate_identifier("collection", collection)?;
+        let kv = self.kv.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("kv store is not configured on this host".to_string())
+        })?;
+        list_collection_items(kv, slug.as_str(), collection, None).await
+    }
+
+    pub(crate) async fn admin_put_collection_item(
+        &self,
+        headers: &[(String, String)],
+        slug: &Slug,
+        collection: &str,
+        key: &str,
+        value: &JsonValue,
+    ) -> Result<(), Error> {
+        self.require_admin(headers, "write collection").await?;
+        validate_identifier("collection", collection)?;
+        validate_identifier("key", key)?;
+        let serialized = serde_json::to_vec(value)
+            .map_err(|err| Error::InvalidInput(format!("failed to serialize value: {err}")))?;
+        if serialized.len() > MAX_ADMIN_DB_VALUE_BYTES {
+            return Err(Error::PayloadTooLarge {
+                size: u64::try_from(serialized.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_ADMIN_DB_VALUE_BYTES).unwrap_or(1_048_576),
+            });
+        }
+        let kv = self.kv.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("kv store is not configured on this host".to_string())
+        })?;
+        let composite_key = format!("{collection}/{key}");
+        kv.kv_set(slug.as_str(), &composite_key, value).await
+    }
+
+    pub(crate) async fn admin_delete_collection_item(
+        &self,
+        headers: &[(String, String)],
+        slug: &Slug,
+        collection: &str,
+        key: &str,
+    ) -> Result<bool, Error> {
+        self.require_admin(headers, "delete collection item")
+            .await?;
+        validate_identifier("collection", collection)?;
+        validate_identifier("key", key)?;
+        let kv = self.kv.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("kv store is not configured on this host".to_string())
+        })?;
+        let composite_key = format!("{collection}/{key}");
+        kv.kv_delete(slug.as_str(), &composite_key).await
+    }
+
+    pub async fn admin_sign_artifact(
+        &self,
+        headers: &[(String, String)],
+        slug: &Slug,
+        ttl_seconds: Option<u64>,
+    ) -> Result<SignedLinkResponse, Error> {
+        self.require_admin(headers, "sign artifact link").await?;
+        let ttl = ttl_seconds.unwrap_or(DEFAULT_SIGNED_LINK_TTL_SECS);
+        if ttl == 0 || ttl > MAX_SIGNED_LINK_TTL_SECS {
+            return Err(Error::InvalidInput(format!(
+                "ttl_seconds must be between 1 and {MAX_SIGNED_LINK_TTL_SECS}"
+            )));
+        }
+        let ttl_i64 = i64::try_from(ttl)
+            .map_err(|_| Error::InvalidInput("ttl_seconds overflow".to_string()))?;
+        let now_unix = self.clock.now_unix();
+        let expires_at = now_unix
+            .checked_add(ttl_i64)
+            .ok_or_else(|| Error::InvalidInput("signed link expiration overflow".to_string()))?;
+
+        let mut artifact = self.load_artifact(slug).await?;
+        if let Visibility::Signed {
+            expires_at: existing,
+        } = artifact.visibility
+        {
+            if expires_at > existing {
+                artifact.visibility = Visibility::Signed { expires_at };
+                self.meta.put(&artifact).await?;
+            }
+        }
+
+        let sig = sign_slug(&self.config.signing_secret, &artifact.slug, expires_at)?;
+        let signed_url = format!(
+            "https://{}.{}/?exp={expires_at}&sig={sig}",
+            artifact.slug, self.config.base_domain
+        );
+        Ok(SignedLinkResponse {
+            signed_url,
+            expires_at,
+        })
+    }
+
+    pub async fn admin_create_token(
+        &self,
+        headers: &[(String, String)],
+        name: &str,
+        scopes: Option<Vec<String>>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<MintedToken, Error> {
+        let principal = self.require_admin(headers, "create api token").await?;
+        let tokens = self.require_tokens()?;
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.len() > MAX_TOKEN_NAME_LEN {
+            return Err(Error::InvalidInput(format!(
+                "token name must be between 1 and {MAX_TOKEN_NAME_LEN} characters"
+            )));
+        }
+
+        let raw_scopes = scopes.unwrap_or_else(|| vec!["*".to_string()]);
+        let validated_scopes = validate_token_scopes(&raw_scopes)?;
+        let now_unix = self.clock.now_unix();
+        let expires_at =
+            match ttl_seconds {
+                Some(0) => {
+                    return Err(Error::InvalidInput(
+                        "ttl_seconds must be positive".to_string(),
+                    ));
+                }
+                Some(ttl) => {
+                    let ttl_i64 = i64::try_from(ttl)
+                        .map_err(|_| Error::InvalidInput("ttl_seconds overflow".to_string()))?;
+                    Some(now_unix.checked_add(ttl_i64).ok_or_else(|| {
+                        Error::InvalidInput("token expiration overflow".to_string())
+                    })?)
+                }
+                None => None,
+            };
+
+        let id = generate_token_id()?;
+        let raw_token = generate_api_token()?;
+        let token_hash = hash_api_token(&self.config.signing_secret, &raw_token)?;
+        let record = TokenRecord {
+            id: id.clone(),
+            name: trimmed_name.to_string(),
+            principal: principal.id.clone(),
+            scopes: validated_scopes.clone(),
+            created_at: now_unix,
+            expires_at,
+            revoked_at: None,
+        };
+        tokens.create_token(&token_hash, &record).await?;
+
+        Ok(MintedToken {
+            id,
+            name: trimmed_name.to_string(),
+            token: raw_token,
+            principal: principal.id,
+            scopes: validated_scopes,
+            created_at: now_unix,
+            expires_at,
+        })
+    }
+
+    pub async fn admin_list_tokens(
+        &self,
+        headers: &[(String, String)],
+    ) -> Result<Vec<TokenRecord>, Error> {
+        self.require_admin(headers, "list api tokens").await?;
+        self.require_tokens()?.list_tokens().await
+    }
+
+    pub async fn admin_revoke_token(
+        &self,
+        headers: &[(String, String)],
+        id: &str,
+    ) -> Result<bool, Error> {
+        self.require_admin(headers, "revoke api token").await?;
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidInput(
+                "token id must not be empty".to_string(),
+            ));
+        }
+        let now_unix = self.clock.now_unix();
+        self.require_tokens()?.revoke_token(trimmed, now_unix).await
+    }
+
+    pub async fn oauth_create_code(
+        &self,
+        headers: &[(String, String)],
+        redirect_uri: &str,
+        code_challenge: &str,
+    ) -> Result<String, Error> {
+        let principal = self.require_principal(headers, "authorize oauth").await?;
+        let tokens = self.require_tokens()?;
+        let scopes = self.resolve_scopes_for_principal(&principal).await?;
+        let now_unix = self.clock.now_unix();
+        let expires_at = now_unix
+            .checked_add(OAUTH_CODE_TTL_SECS)
+            .ok_or_else(|| Error::InvalidInput("oauth code expiration overflow".to_string()))?;
+
+        let raw_code = generate_oauth_code()?;
+        let code_hash = hash_oauth_code(&self.config.signing_secret, &raw_code)?;
+        let record = OAuthCodeRecord {
+            code_hash,
+            principal: principal.id,
+            scopes,
+            redirect_uri: redirect_uri.to_string(),
+            code_challenge: code_challenge.to_string(),
+            created_at: now_unix,
+            expires_at,
+        };
+        tokens.put_oauth_code(&record).await?;
+        Ok(raw_code)
+    }
+
+    pub async fn oauth_exchange_code(
+        &self,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<OAuthTokenResponse, Error> {
+        let tokens = self.require_tokens()?;
+        let now_unix = self.clock.now_unix();
+        let code_hash = hash_oauth_code(&self.config.signing_secret, code)?;
+        let Some(record) = tokens.consume_oauth_code(&code_hash, now_unix).await? else {
+            return Err(Error::Unauthorized(
+                "invalid or expired authorization code".to_string(),
+            ));
+        };
+
+        if record.redirect_uri != redirect_uri {
+            return Err(Error::Unauthorized(
+                "authorization code redirect_uri mismatch".to_string(),
+            ));
+        }
+        if !verify_pkce_s256(code_verifier, &record.code_challenge) {
+            return Err(Error::Unauthorized(
+                "invalid PKCE code_verifier".to_string(),
+            ));
+        }
+
+        let expires_at = now_unix
+            .checked_add(DEFAULT_OAUTH_TOKEN_TTL_SECS)
+            .ok_or_else(|| Error::InvalidInput("token expiration overflow".to_string()))?;
+        let id = generate_token_id()?;
+        let raw_token = generate_api_token()?;
+        let token_hash = hash_api_token(&self.config.signing_secret, &raw_token)?;
+        let token_record = TokenRecord {
+            id,
+            name: "twenty-cli".to_string(),
+            principal: record.principal.clone(),
+            scopes: record.scopes.clone(),
+            created_at: now_unix,
+            expires_at: Some(expires_at),
+            revoked_at: None,
+        };
+        tokens.create_token(&token_hash, &token_record).await?;
+
+        Ok(OAuthTokenResponse {
+            access_token: raw_token,
+            token_type: "Bearer".to_string(),
+            expires_in: DEFAULT_OAUTH_TOKEN_TTL_SECS,
+            principal: record.principal,
+            scopes: record.scopes,
+        })
+    }
+
+    pub async fn admin_list_members(
+        &self,
+        headers: &[(String, String)],
+    ) -> Result<Vec<MemberRecord>, Error> {
+        self.require_admin(headers, "list members").await?;
+        self.require_members()?.list_members().await
+    }
+
+    pub async fn admin_add_member(
+        &self,
+        headers: &[(String, String)],
+        email: &Email,
+        role: &str,
+        scopes: &[String],
+    ) -> Result<MemberRecord, Error> {
+        self.require_admin(headers, "add member").await?;
+        let role = role.trim();
+        if role.is_empty() {
+            return Err(Error::InvalidInput(
+                "member role must not be empty".to_string(),
+            ));
+        }
+        let mut validated_scopes = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let trimmed = scope.trim();
+            if trimmed != "*" {
+                validate_slug(trimmed)?;
+            }
+            let normalized = trimmed.to_string();
+            if !validated_scopes.contains(&normalized) {
+                validated_scopes.push(normalized);
+            }
+        }
+        let created_at = self.clock.now_unix();
+        self.require_members()?
+            .add_member(email, role, &validated_scopes, created_at)
+            .await?;
+        Ok(MemberRecord {
+            email: email.clone(),
+            role: role.to_string(),
+            scopes: validated_scopes,
+            created_at,
+        })
+    }
+
+    pub async fn admin_remove_member(
+        &self,
+        headers: &[(String, String)],
+        email: &Email,
+    ) -> Result<bool, Error> {
+        self.require_admin(headers, "remove member").await?;
+        let removed = self.require_members()?.remove_member(email).await?;
+        if let Some(tokens) = &self.tokens {
+            let _ = tokens
+                .revoke_tokens_for_principal(email.as_str(), self.clock.now_unix())
+                .await?;
+        }
+        Ok(removed)
     }
 
     pub async fn delete(&self, slug: &Slug, headers: &[(String, String)]) -> Result<(), Error> {
@@ -513,6 +1070,13 @@ impl Twenty {
             return Err(Error::InvalidInput(
                 "cannot bind built-in base domain or its subdomains".to_string(),
             ));
+        }
+        if let Some(root) = self.config.root_host.as_deref() {
+            if domain.as_str() == root || domain.as_str().ends_with(&format!(".{root}")) {
+                return Err(Error::InvalidInput(
+                    "cannot bind built-in root host or its subdomains".to_string(),
+                ));
+            }
         }
 
         let now = self.clock.now_unix();
@@ -574,7 +1138,7 @@ impl Twenty {
             .await?
             .ok_or_else(|| Error::NotFound(format!("domain '{domain}' not found")))?;
 
-        if binding.owner != principal.id {
+        if binding.owner != principal.id || !principal.allows_scope(binding.slug.as_str()) {
             return Err(Error::Forbidden(
                 "only the domain owner can verify it".to_string(),
             ));
@@ -640,7 +1204,7 @@ impl Twenty {
             return Ok(false);
         };
 
-        if binding.owner != principal.id {
+        if binding.owner != principal.id || !principal.allows_scope(binding.slug.as_str()) {
             return Err(Error::Forbidden(
                 "only the domain owner can delete it".to_string(),
             ));
@@ -856,5 +1420,444 @@ mod tests {
             .await
             .expect("bob may claim expired pending domain");
         assert_eq!(claimed.owner, "bob");
+    }
+
+    async fn setup_scoped_service() -> (Twenty, Arc<crate::InMemoryMemberStore>) {
+        use crate::plugins::{AppsPlugin, IdPlugin};
+        use crate::{InMemoryKvStore, InMemoryMemberStore, MemberStore};
+
+        let config = ServiceConfig::new(
+            "example.com",
+            SecretString::new("test-signing-secret-1234567890").expect("secret"),
+        );
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let meta: DynMetaStore = Arc::new(InMemoryMetaStore::new());
+        let kv = Arc::new(InMemoryKvStore::new());
+        let members = Arc::new(InMemoryMemberStore::new());
+        let admins = vec![
+            Email::try_from("owner@example.com").expect("owner"),
+            Email::try_from("co-admin@example.com").expect("co-admin"),
+        ];
+
+        members
+            .add_member(
+                &Email::try_from("client@example.test").expect("alpha"),
+                "member",
+                &["alpha".to_string()],
+                1_700_000_000,
+            )
+            .await
+            .expect("add alpha member");
+        members
+            .add_member(
+                &Email::try_from("all-access@example.com").expect("wildcard"),
+                "member",
+                &["*".to_string()],
+                1_700_000_000,
+            )
+            .await
+            .expect("add wildcard member");
+
+        let auth = Arc::new(
+            BearerAuth::new()
+                .with_token(
+                    SecretString::new("owner-token").expect("tok"),
+                    "owner@example.com",
+                )
+                .with_token(
+                    SecretString::new("co-admin-token").expect("tok"),
+                    "co-admin@example.com",
+                )
+                .with_token(
+                    SecretString::new("alpha-token").expect("tok"),
+                    "client@example.test",
+                )
+                .with_token(
+                    SecretString::new("wildcard-token").expect("tok"),
+                    "all-access@example.com",
+                ),
+        );
+        let clock = Arc::new(FixedClock::new(1_700_000_000));
+        let members_dyn: DynMemberStore = members.clone();
+        let apps_plugin = Arc::new(
+            AppsPlugin::new(Arc::clone(&meta), kv, "example.com")
+                .with_members(Arc::clone(&members_dyn), admins.clone()),
+        );
+        let svc = Twenty::new(config, blobs, meta, auth, clock)
+            .expect("service")
+            .with_members(members_dyn, admins)
+            .with_plugin(Arc::new(IdPlugin::new()))
+            .with_plugin(apps_plugin);
+
+        for slug_str in ["alpha", "beta"] {
+            let mut grants = BTreeMap::new();
+            grants.insert("id".to_string(), serde_json::json!({}));
+            grants.insert("apps".to_string(), serde_json::json!({ "slugs": ["*"] }));
+            svc.publish(
+                &auth_header("owner-token"),
+                PublishRequest {
+                    slug: Slug::try_from(slug_str).expect("slug"),
+                    visibility: Visibility::Private,
+                    grants,
+                    assets: vec![PublishAsset {
+                        path: AssetPath::try_from("index.html").expect("path"),
+                        content_type: "text/html".to_string(),
+                        bytes: format!("<h1>{slug_str}</h1>").into_bytes(),
+                    }],
+                },
+            )
+            .await
+            .expect("publish private");
+        }
+        (svc, members)
+    }
+
+    #[tokio::test]
+    async fn member_scopes_isolate_private_artifacts() {
+        let (svc, _members) = setup_scoped_service().await;
+        let alpha = Slug::try_from("alpha").expect("slug");
+        let beta = Slug::try_from("beta").expect("slug");
+        let index = AssetPath::try_from("index.html").expect("path");
+        let alpha_auth = auth_header("alpha-token");
+
+        let ok = svc
+            .serve(&alpha, &index, &alpha_auth, None)
+            .await
+            .expect("scoped member must access own private artifact");
+        assert_eq!(ok.bytes, b"<h1>alpha</h1>");
+
+        let forbidden_serve = svc
+            .serve(&beta, &index, &alpha_auth, None)
+            .await
+            .expect_err("scoped member must get 403 on another client's private artifact");
+        assert_eq!(forbidden_serve.status_code(), 403);
+
+        let forbidden_plugin = svc
+            .invoke_plugin(
+                PluginCall {
+                    slug: &beta,
+                    plugin_id: "id",
+                    method: "whoami",
+                    body: b"{}",
+                    caller: CallerKind::Viewer,
+                },
+                &alpha_auth,
+                None,
+            )
+            .await
+            .expect_err("scoped member must get 403 invoking plugin on another client's artifact");
+        assert_eq!(forbidden_plugin.status_code(), 403);
+
+        let apps_resp = svc
+            .invoke_plugin(
+                PluginCall {
+                    slug: &alpha,
+                    plugin_id: "apps",
+                    method: "list",
+                    body: b"{}",
+                    caller: CallerKind::Viewer,
+                },
+                &alpha_auth,
+                None,
+            )
+            .await
+            .expect("apps list");
+        let parsed: JsonValue = serde_json::from_slice(&apps_resp).expect("json");
+        let visible_slugs: Vec<&str> = parsed
+            .get("apps")
+            .and_then(JsonValue::as_array)
+            .expect("apps array")
+            .iter()
+            .filter_map(|app| app.get("slug").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(visible_slugs, vec!["alpha"]);
+    }
+
+    #[tokio::test]
+    async fn admin_and_wildcard_member_access_all_private_artifacts() {
+        let (svc, _members) = setup_scoped_service().await;
+        let alpha = Slug::try_from("alpha").expect("slug");
+        let beta = Slug::try_from("beta").expect("slug");
+        let index = AssetPath::try_from("index.html").expect("path");
+
+        for token in ["co-admin-token", "wildcard-token"] {
+            let hdrs = auth_header(token);
+            for slug in [&alpha, &beta] {
+                svc.serve(slug, &index, &hdrs, None)
+                    .await
+                    .expect("admin or wildcard member must access both private artifacts");
+            }
+        }
+    }
+
+    fn build_token_scoped_service() -> Twenty {
+        use crate::{
+            ChainedAuth, InMemoryDomainStore, InMemoryKvStore, InMemoryTokenStore,
+            StaticDomainVerifier, TokenStoreAuth,
+        };
+
+        let tokens = Arc::new(InMemoryTokenStore::new());
+        let signing = SecretString::new("test-signing-secret").expect("secret");
+        let clock = Arc::new(FixedClock::new(1_700_000_000));
+        let token_auth = TokenStoreAuth::new_with_clock(
+            signing.clone(),
+            Arc::clone(&tokens) as DynTokenStore,
+            clock.clone(),
+        );
+        let static_auth = BearerAuth::new().with_token(
+            SecretString::new("admin-token").expect("secret"),
+            "alice@example.com",
+        );
+
+        Twenty::new(
+            ServiceConfig::new("twenty.example", signing),
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(InMemoryMetaStore::new()),
+            Arc::new(
+                ChainedAuth::new()
+                    .with_provider(static_auth)
+                    .with_provider(token_auth),
+            ),
+            clock,
+        )
+        .expect("service")
+        .with_tokens(tokens)
+        .with_kv(Arc::new(InMemoryKvStore::new()))
+        .with_domains(
+            Arc::new(InMemoryDomainStore::new()),
+            Arc::new(StaticDomainVerifier::default()),
+        )
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_token_is_isolated_across_signed_delete_list_and_domains() {
+        use crate::Domain;
+
+        let svc = build_token_scoped_service();
+
+        let admin = auth_header("admin-token");
+        let slug_a = Slug::try_from("slug-a").expect("slug-a");
+        let slug_b = Slug::try_from("slug-b").expect("slug-b");
+        let index = AssetPath::try_from("index.html").expect("index");
+
+        for slug in [&slug_a, &slug_b] {
+            svc.publish(
+                &admin,
+                PublishRequest {
+                    slug: slug.clone(),
+                    visibility: Visibility::Signed {
+                        expires_at: 1_800_000_000,
+                    },
+                    grants: BTreeMap::new(),
+                    assets: vec![PublishAsset {
+                        path: index.clone(),
+                        content_type: "text/html".to_string(),
+                        bytes: format!("<h1>{slug}</h1>").into_bytes(),
+                    }],
+                },
+            )
+            .await
+            .expect("publish signed");
+        }
+
+        let domain_b = Domain::try_from("b.example.com").expect("domain");
+        svc.request_domain(&admin, &slug_b, domain_b.clone())
+            .await
+            .expect("request domain for slug-b");
+
+        let minted = svc
+            .admin_create_token(&admin, "only-a", Some(vec!["slug-a".to_string()]), None)
+            .await
+            .expect("mint scoped token");
+        let scoped = auth_header(&minted.token);
+
+        // Allowed on slug-a; blocked on slug-b across serve, list, delete, sign, and domain ops
+        svc.serve(&slug_a, &index, &scoped, None)
+            .await
+            .expect("scoped token may serve owned signed slug-a");
+
+        assert_eq!(
+            svc.serve(&slug_b, &index, &scoped, None)
+                .await
+                .expect_err("must not bypass signed visibility on slug-b")
+                .status_code(),
+            401
+        );
+        let listed = svc.list(&scoped).await.expect("list");
+        let listed_slugs: Vec<&str> = listed.iter().map(|a| a.slug.as_str()).collect();
+        assert_eq!(listed_slugs, vec!["slug-a"]);
+        assert_eq!(
+            svc.delete(&slug_b, &scoped)
+                .await
+                .expect_err("must not delete slug-b")
+                .status_code(),
+            403
+        );
+        assert_eq!(
+            svc.admin_sign_artifact(&scoped, &slug_b, Some(60))
+                .await
+                .expect_err("must not sign slug-b")
+                .status_code(),
+            403
+        );
+        assert_eq!(
+            svc.verify_domain(&scoped, &domain_b)
+                .await
+                .expect_err("must not verify domain on slug-b")
+                .status_code(),
+            403
+        );
+        assert_eq!(
+            svc.delete_domain(&scoped, &domain_b)
+                .await
+                .expect_err("must not delete domain on slug-b")
+                .status_code(),
+            403
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_put_collection_item_enforces_one_mib_cap() {
+        use crate::InMemoryKvStore;
+
+        let kv = Arc::new(InMemoryKvStore::new());
+        let svc = Twenty::new(
+            ServiceConfig::new(
+                "twenty.example",
+                SecretString::new("test-signing-secret").expect("secret"),
+            ),
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(InMemoryMetaStore::new()),
+            Arc::new(BearerAuth::new().with_token(
+                SecretString::new("admin-token").expect("secret"),
+                "alice@example.com",
+            )),
+            Arc::new(FixedClock::new(1_700_000_000)),
+        )
+        .expect("service")
+        .with_kv(kv);
+
+        let admin = auth_header("admin-token");
+        let slug = Slug::try_from("acme").expect("slug");
+        let oversized = serde_json::json!({ "blob": "x".repeat(1_048_577) });
+        let err = svc
+            .admin_put_collection_item(&admin, &slug, "notes", "big", &oversized)
+            .await
+            .expect_err("values over 1 MiB must be rejected");
+        assert_eq!(err.status_code(), 413);
+        assert!(matches!(err, Error::PayloadTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn request_domain_rejects_root_host_and_its_subdomains() {
+        use crate::{InMemoryDomainStore, StaticDomainVerifier};
+
+        let svc = Twenty::new(
+            ServiceConfig::new(
+                "example.com",
+                SecretString::new("test-signing-secret").expect("secret"),
+            )
+            .with_root_host("portal.example.org"),
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(InMemoryMetaStore::new()),
+            Arc::new(BearerAuth::new().with_token(
+                SecretString::new("admin-token").expect("secret"),
+                "owner@example.com",
+            )),
+            Arc::new(FixedClock::new(1_700_000_000)),
+        )
+        .expect("service")
+        .with_domains(
+            Arc::new(InMemoryDomainStore::new()),
+            Arc::new(StaticDomainVerifier::new()),
+        );
+
+        let admin = auth_header("admin-token");
+        let slug = Slug::try_from("alpha").expect("slug");
+        svc.publish(
+            &admin,
+            PublishRequest {
+                slug: slug.clone(),
+                visibility: Visibility::Public,
+                grants: BTreeMap::new(),
+                assets: vec![PublishAsset {
+                    path: AssetPath::try_from("index.html").expect("path"),
+                    content_type: "text/html".to_string(),
+                    bytes: b"<h1>alpha</h1>".to_vec(),
+                }],
+            },
+        )
+        .await
+        .expect("publish");
+
+        for host in ["portal.example.org", "sub.portal.example.org"] {
+            let domain = Domain::try_from(host).expect("domain");
+            let err = svc
+                .request_domain(&admin, &slug, domain)
+                .await
+                .expect_err("root host and subdomains must be rejected");
+            assert_eq!(err.status_code(), 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_member_invalidates_unconsumed_oauth_code() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest, Sha256};
+
+        use crate::{InMemoryMemberStore, InMemoryTokenStore, MemberStore};
+
+        let members = Arc::new(InMemoryMemberStore::new());
+        let tokens = Arc::new(InMemoryTokenStore::new());
+        let admin_email = Email::try_from("admin@example.com").expect("admin email");
+        let member_email = Email::try_from("member@example.com").expect("member email");
+        members
+            .add_member(&member_email, "member", &[], 1_700_000_000)
+            .await
+            .expect("add member");
+
+        let svc = Twenty::new(
+            ServiceConfig::new(
+                "twenty.example",
+                SecretString::new("test-signing-secret").expect("secret"),
+            ),
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(InMemoryMetaStore::new()),
+            Arc::new(
+                BearerAuth::new()
+                    .with_token(
+                        SecretString::new("admin-token").expect("secret"),
+                        "admin@example.com",
+                    )
+                    .with_token(
+                        SecretString::new("member-token").expect("secret"),
+                        "member@example.com",
+                    ),
+            ),
+            Arc::new(FixedClock::new(1_700_000_000)),
+        )
+        .expect("service")
+        .with_members(members, vec![admin_email])
+        .with_tokens(tokens);
+
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let redirect_uri = "http://127.0.0.1:41234/callback";
+        let code = svc
+            .oauth_create_code(&auth_header("member-token"), redirect_uri, &challenge)
+            .await
+            .expect("create oauth code");
+
+        let removed = svc
+            .admin_remove_member(&auth_header("admin-token"), &member_email)
+            .await
+            .expect("remove member");
+        assert!(removed);
+
+        let err = svc
+            .oauth_exchange_code(&code, verifier, redirect_uri)
+            .await
+            .expect_err("removed member oauth code must not be exchangeable");
+        assert_eq!(err.status_code(), 401);
     }
 }

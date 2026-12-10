@@ -7,8 +7,12 @@ use serde_json::Value as JsonValue;
 use crate::crypto::constant_time_secret_eq;
 use crate::traits::{
     Auth, BlobStore, Clock, DomainStore, DomainVerifier, KvStore, MemberStore, MetaStore,
+    TokenStore,
 };
-use crate::types::{Artifact, DomainBinding, Error, KvWriteOutcome, MemberRecord, Principal};
+use crate::types::{
+    Artifact, DomainBinding, Error, KvWriteOutcome, MemberRecord, OAuthCodeRecord, Principal,
+    TokenRecord,
+};
 use crate::validate::{BlobKey, Domain, Email, SecretString, Slug};
 
 pub const SESSION_COOKIE_NAME: &str = "twenty_session";
@@ -364,6 +368,14 @@ impl MemberStore for InMemoryMemberStore {
         Ok(guard.remove(email).is_some())
     }
 
+    async fn get_member(&self, email: &Email) -> Result<Option<MemberRecord>, Error> {
+        let guard = self
+            .members
+            .read()
+            .map_err(|_| lock_poisoned("member store"))?;
+        Ok(guard.get(email).cloned())
+    }
+
     async fn list_members(&self) -> Result<Vec<MemberRecord>, Error> {
         let guard = self
             .members
@@ -432,12 +444,7 @@ impl BearerAuth {
 
     #[must_use]
     pub fn with_token(mut self, token: SecretString, principal_id: impl Into<String>) -> Self {
-        self.tokens.push((
-            token,
-            Principal {
-                id: principal_id.into(),
-            },
-        ));
+        self.tokens.push((token, Principal::new(principal_id)));
         self
     }
 }
@@ -469,5 +476,144 @@ impl Auth for BearerAuth {
             }
         }
         Ok(matched)
+    }
+}
+
+#[derive(Debug, Default)]
+struct TokenStoreState {
+    tokens_by_hash: BTreeMap<String, TokenRecord>,
+    hash_by_id: BTreeMap<String, String>,
+    oauth_codes: BTreeMap<String, OAuthCodeRecord>,
+}
+
+/// In-memory [`TokenStore`] for tests and local development.
+#[derive(Debug, Default)]
+pub struct InMemoryTokenStore {
+    state: RwLock<TokenStoreState>,
+}
+
+impl InMemoryTokenStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl TokenStore for InMemoryTokenStore {
+    async fn create_token(&self, token_hash: &str, record: &TokenRecord) -> Result<(), Error> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| lock_poisoned("token store"))?;
+        guard
+            .hash_by_id
+            .insert(record.id.clone(), token_hash.to_string());
+        guard
+            .tokens_by_hash
+            .insert(token_hash.to_string(), record.clone());
+        Ok(())
+    }
+
+    async fn lookup_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, Error> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| lock_poisoned("token store"))?;
+        // Constant-time scan over stored hashes to avoid timing leaks on in-memory lookups.
+        let mut matched: Option<TokenRecord> = None;
+        for (stored_hash, record) in &guard.tokens_by_hash {
+            if constant_time_secret_eq(stored_hash, token_hash) {
+                matched = Some(record.clone());
+            }
+        }
+        Ok(matched)
+    }
+
+    async fn list_tokens(&self) -> Result<Vec<TokenRecord>, Error> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| lock_poisoned("token store"))?;
+        let mut list: Vec<TokenRecord> = guard.tokens_by_hash.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(list)
+    }
+
+    async fn revoke_token(&self, id: &str, revoked_at: i64) -> Result<bool, Error> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| lock_poisoned("token store"))?;
+        let Some(hash) = guard.hash_by_id.get(id).cloned() else {
+            return Ok(false);
+        };
+        let Some(record) = guard.tokens_by_hash.get_mut(&hash) else {
+            return Ok(false);
+        };
+        if record.revoked_at.is_some() {
+            return Ok(false);
+        }
+        record.revoked_at = Some(revoked_at);
+        Ok(true)
+    }
+
+    async fn revoke_tokens_for_principal(
+        &self,
+        principal_email: &str,
+        revoked_at: i64,
+    ) -> Result<u64, Error> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| lock_poisoned("token store"))?;
+        let mut count = 0_u64;
+        for record in guard.tokens_by_hash.values_mut() {
+            if record.revoked_at.is_none() && record.principal.eq_ignore_ascii_case(principal_email)
+            {
+                record.revoked_at = Some(revoked_at);
+                count = count.saturating_add(1);
+            }
+        }
+        guard
+            .oauth_codes
+            .retain(|_, code| !code.principal.eq_ignore_ascii_case(principal_email));
+        Ok(count)
+    }
+
+    async fn put_oauth_code(&self, code: &OAuthCodeRecord) -> Result<(), Error> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| lock_poisoned("token store"))?;
+        guard
+            .oauth_codes
+            .retain(|_, existing| existing.expires_at > code.created_at);
+        guard
+            .oauth_codes
+            .insert(code.code_hash.clone(), code.clone());
+        Ok(())
+    }
+
+    async fn consume_oauth_code(
+        &self,
+        code_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<OAuthCodeRecord>, Error> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| lock_poisoned("token store"))?;
+        let Some(record) = guard.oauth_codes.remove(code_hash) else {
+            return Ok(None);
+        };
+        if record.expires_at <= now_unix {
+            return Ok(None);
+        }
+        Ok(Some(record))
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::SystemClock;
-use crate::{DynClock, DynMemberStore, Email, Error, Plugin, PluginContext};
+use crate::{DynClock, DynMemberStore, DynTokenStore, Email, Error, Plugin, PluginContext};
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 
@@ -16,6 +16,7 @@ const INVITES_PLUGIN_ID: &str = "invites";
 #[derive(Clone)]
 pub struct InvitesPlugin {
     members: DynMemberStore,
+    tokens: Option<DynTokenStore>,
     admin_owners: Vec<Email>,
     clock: DynClock,
 }
@@ -41,9 +42,16 @@ impl InvitesPlugin {
     ) -> Self {
         Self {
             members,
+            tokens: None,
             admin_owners,
             clock,
         }
+    }
+
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: DynTokenStore) -> Self {
+        self.tokens = Some(tokens);
+        self
     }
 
     fn is_admin_email(&self, candidate: &str) -> bool {
@@ -59,6 +67,11 @@ impl InvitesPlugin {
                 "admin authentication required to manage invites".to_string(),
             ));
         };
+        if !principal.allows_admin() {
+            return Err(Error::Forbidden(
+                "token scope does not allow managing invites".to_string(),
+            ));
+        }
         if !self.is_admin_email(&principal.id) {
             return Err(Error::Forbidden(
                 "caller is not an authorized site admin".to_string(),
@@ -156,6 +169,12 @@ impl Plugin for InvitesPlugin {
             "remove" => {
                 let req: InviteRemoveRequest = decode_json_body(body)?;
                 let removed = self.members.remove_member(&req.email).await?;
+                if let Some(tokens) = &self.tokens {
+                    let now = self.clock.now_unix();
+                    let _ = tokens
+                        .revoke_tokens_for_principal(req.email.as_str(), now)
+                        .await?;
+                }
                 encode_json_response(&json!({
                     "removed": removed,
                     "email": req.email,
@@ -178,7 +197,7 @@ mod tests {
         PluginContext {
             slug: Slug::try_from("admin").expect("slug"),
             owner: owner.to_string(),
-            principal: principal.map(|id| Principal { id: id.to_string() }),
+            principal: principal.map(Principal::new),
             caller: CallerKind::Viewer,
             grant_policy: json!({}),
         }
@@ -269,5 +288,112 @@ mod tests {
         .expect("json");
         assert_eq!(rm_res.get("removed"), Some(&json!(true)));
         assert!(!store.is_member(&bob).await.expect("removed"));
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_token_cannot_manage_invites() {
+        let store = Arc::new(InMemoryMemberStore::new());
+        let admin_email = Email::try_from("admin@example.com").expect("email");
+        let plugin = InvitesPlugin::new(store, vec![admin_email]);
+
+        let scoped_ctx = PluginContext {
+            slug: Slug::try_from("admin").expect("slug"),
+            owner: "admin@example.com".to_string(),
+            principal: Some(Principal::with_scopes(
+                "admin@example.com",
+                vec!["slug-a".to_string()],
+            )),
+            caller: CallerKind::Viewer,
+            grant_policy: json!({}),
+        };
+        let err = plugin
+            .handle(scoped_ctx, "list", b"{}")
+            .await
+            .expect_err("slug-scoped token minted by admin must be rejected");
+        assert_eq!(err.status_code(), 403);
+
+        let admin_scoped_ctx = PluginContext {
+            slug: Slug::try_from("admin").expect("slug"),
+            owner: "admin@example.com".to_string(),
+            principal: Some(Principal::with_scopes(
+                "admin@example.com",
+                vec!["admin".to_string()],
+            )),
+            caller: CallerKind::Viewer,
+            grant_policy: json!({}),
+        };
+        plugin
+            .handle(admin_scoped_ctx, "list", b"{}")
+            .await
+            .expect("explicit admin scope must succeed");
+    }
+
+    #[tokio::test]
+    async fn remove_member_revokes_principal_tokens() {
+        use crate::{FixedClock, InMemoryTokenStore, TokenRecord, TokenStore};
+
+        let members = Arc::new(InMemoryMemberStore::new());
+        let tokens = Arc::new(InMemoryTokenStore::new());
+        let clock = Arc::new(FixedClock::new(1_700_000_500));
+        let admin_email = Email::try_from("admin@example.com").expect("email");
+        let bob_email = Email::try_from("bob@example.com").expect("email");
+        members
+            .add_member(&bob_email, "member", &[], 1_700_000_000)
+            .await
+            .expect("add bob");
+
+        let bob_token = TokenRecord {
+            id: "tok_bob".to_string(),
+            name: "bob-cli".to_string(),
+            principal: "Bob@Example.com".to_string(),
+            scopes: vec![],
+            created_at: 1_700_000_000,
+            expires_at: None,
+            revoked_at: None,
+        };
+        let other_token = TokenRecord {
+            id: "tok_other".to_string(),
+            name: "other-cli".to_string(),
+            principal: "alice@example.com".to_string(),
+            scopes: vec![],
+            created_at: 1_700_000_000,
+            expires_at: None,
+            revoked_at: None,
+        };
+        tokens
+            .create_token("hash_bob", &bob_token)
+            .await
+            .expect("create bob token");
+        tokens
+            .create_token("hash_other", &other_token)
+            .await
+            .expect("create other token");
+
+        let plugin = InvitesPlugin::new_with_clock(members.clone(), vec![admin_email], clock)
+            .with_tokens(tokens.clone());
+
+        let remove_body = serde_json::to_vec(&json!({ "email": "bob@example.com" })).expect("rm");
+        plugin
+            .handle(
+                ctx("admin@example.com", Some("admin@example.com")),
+                "remove",
+                &remove_body,
+            )
+            .await
+            .expect("remove member");
+
+        let bob_after = tokens
+            .lookup_token_by_hash("hash_bob")
+            .await
+            .expect("lookup bob")
+            .expect("bob token exists");
+        assert_eq!(bob_after.revoked_at, Some(1_700_000_500));
+
+        let other_after = tokens
+            .lookup_token_by_hash("hash_other")
+            .await
+            .expect("lookup other")
+            .expect("other token exists");
+        assert_eq!(other_after.revoked_at, None);
     }
 }

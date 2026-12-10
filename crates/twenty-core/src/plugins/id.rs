@@ -88,9 +88,7 @@ mod tests {
 
         let authed_bytes = plugin
             .handle(
-                ctx_with_principal(Some(Principal {
-                    id: "alice@example.com".to_string(),
-                })),
+                ctx_with_principal(Some(Principal::new("alice@example.com"))),
                 "me",
                 b"{}",
             )

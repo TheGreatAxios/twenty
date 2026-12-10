@@ -10,6 +10,7 @@ mod util;
 
 pub use apps::AppsPlugin;
 pub use db::DbPlugin;
+pub(crate) use db::{list_collection_items, validate_identifier, CollectionItem};
 pub use fs::FsPlugin;
 pub use id::IdPlugin;
 pub use invites::InvitesPlugin;

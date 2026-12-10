@@ -150,9 +150,12 @@ await fetch("https://billing.example.com/_plugins/db/put", {
 
 3. In the browser app, call `window.twenty.db.get({ collection: "entitlements", key: userId })`. Browsers read the verified record and receive `403` on write attempts.
 
-## 5. Follow strict CSP and DOM hygiene
+## 5. Follow strict CSP, signed-link, and DOM hygiene
 
 - Serve all scripts, stylesheets, and data assets from the pushed folder. Use local or system font stacks instead of external CDNs unless you allow those origins in `security-headers`.
-- Include an inline SVG data-URI favicon in `<head>` so `/favicon.ico` never returns `404`.
+- Include an inline SVG data-URI favicon in `<head>` so `/favicon.ico` never returns `404` (or `401` on signed links).
+- On `--signed` apps, hydrate subresources with `img[data-src]`, iframe `src`, and `/client/twenty.js` forwarding `location.search`. Never set a static `src=` on signed images, or the browser triggers unsigned `401` requests before hydration.
+- Pass a single options object to every `window.twenty.db` call (`{ collection, key, value }` for `put`, `{ collection, prefix }` for `list`), and declare both access modes and exported schemas in one JSON payload with `--grant 'db={"collections":...,"exports":...}'`.
+- Same-origin multi-option iframe hubs require `frame-ancestors 'self'` (via `--grant 'security-headers={"frame_ancestors":["https://<slug>.<domain>"]}'` or same-origin hosting).
 - Set both `id` and `name` on every form input, select, and textarea.
 - Patch only changed text nodes, attributes, or rows during typing or filtering so focus and scroll position remain intact.

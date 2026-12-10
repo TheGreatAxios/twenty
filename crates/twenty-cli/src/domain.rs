@@ -1,91 +1,111 @@
+use std::fmt::Write as _;
+use std::process::ExitCode;
+
 use serde::{Deserialize, Serialize};
+use squelch::Squelch;
 use twenty_core::{Domain, DomainBinding, DomainStatus, Error};
 
 use crate::cli::{DomainAddArgs, DomainArgs, DomainCommand, DomainListArgs, DomainTargetArgs};
 use crate::http_client::{decode_json_response, prepare_client};
+use crate::to_squelch_error;
 
 #[derive(Debug, Serialize)]
 struct RequestDomainPayload<'a> {
     domain: &'a Domain,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RequestDomainResponse {
     binding: DomainBinding,
     txt_host: String,
     txt_value: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ListDomainsResponse {
     domains: Vec<DomainBinding>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct VerifyDomainResponse {
     binding: DomainBinding,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct DeleteDomainResponse {
     deleted: bool,
 }
 
-/// Executes `twenty domain <add|verify|list|remove>`.
-pub(crate) async fn run_domain(args: DomainArgs) -> Result<(), Error> {
+pub(crate) fn domain_command_name(args: &DomainArgs) -> &'static str {
     match args.command {
-        DomainCommand::Add(cmd) => run_add(cmd).await,
-        DomainCommand::Verify(cmd) => run_verify(cmd).await,
-        DomainCommand::List(cmd) => run_list(cmd).await,
-        DomainCommand::Remove(cmd) => run_remove(cmd).await,
+        DomainCommand::Add(_) => "twenty domain add",
+        DomainCommand::Verify(_) => "twenty domain verify",
+        DomainCommand::List(_) => "twenty domain list",
+        DomainCommand::Remove(_) => "twenty domain remove",
     }
 }
 
-async fn run_add(args: DomainAddArgs) -> Result<(), Error> {
-    let resp = add_domain(&args).await?;
-    println!(
+/// Executes `twenty domain <add|verify|list|remove>`.
+pub(crate) async fn run_domain(io: &Squelch, args: DomainArgs) -> ExitCode {
+    match args.command {
+        DomainCommand::Add(cmd) => {
+            let res = add_domain(&cmd).await.map_err(to_squelch_error);
+            io.finish(res, render_add_human)
+        }
+        DomainCommand::Verify(cmd) => {
+            let res = verify_domain(&cmd).await.map_err(to_squelch_error);
+            io.finish(res, render_verify_human)
+        }
+        DomainCommand::List(cmd) => {
+            let slug = cmd.slug.to_string();
+            let res = list_domains(&cmd).await.map_err(to_squelch_error);
+            io.finish(res, |resp| render_list_human(&slug, resp))
+        }
+        DomainCommand::Remove(cmd) => {
+            let domain = cmd.domain.to_string();
+            let res = remove_domain(&cmd).await.map_err(to_squelch_error);
+            io.finish(res, |resp| render_remove_human(&domain, resp))
+        }
+    }
+}
+
+fn render_add_human(resp: &RequestDomainResponse) -> String {
+    let mut out = format!(
         "Domain {} bound to '{}' (pending verification).",
         resp.binding.domain, resp.binding.slug
     );
-    if let Some(txt_value) = resp.txt_value {
-        println!("Add this DNS TXT record:");
-        println!("  {} TXT \"{}\"", resp.txt_host, txt_value);
-        println!("Then run:");
-        println!("  twenty domain verify {}", resp.binding.domain);
+    if let Some(txt_value) = &resp.txt_value {
+        let _ = write!(
+            out,
+            "\nAdd this DNS TXT record:\n  {} TXT \"{}\"\nThen run:\n  twenty domain verify {}",
+            resp.txt_host, txt_value, resp.binding.domain
+        );
     }
-    Ok(())
+    out
 }
 
-async fn run_verify(args: DomainTargetArgs) -> Result<(), Error> {
-    let resp = verify_domain(&args).await?;
+fn render_verify_human(resp: &VerifyDomainResponse) -> String {
     let status = status_label(&resp.binding.state);
-    println!(
-        "{}: {} -> {}",
-        status, resp.binding.domain, resp.binding.slug
-    );
-    Ok(())
+    format!("{status}: {} -> {}", resp.binding.domain, resp.binding.slug)
 }
 
-async fn run_list(args: DomainListArgs) -> Result<(), Error> {
-    let resp = list_domains(&args).await?;
+fn render_list_human(slug: &str, resp: &ListDomainsResponse) -> String {
     if resp.domains.is_empty() {
-        println!("No custom domains bound to '{}'.", args.slug);
-        return Ok(());
+        return format!("No custom domains bound to '{slug}'.");
     }
-    for binding in resp.domains {
-        println!("{}\t{}", binding.domain, status_label(&binding.state));
+    let mut out = String::new();
+    for binding in &resp.domains {
+        let _ = writeln!(out, "{}\t{}", binding.domain, status_label(&binding.state));
     }
-    Ok(())
+    out.trim_end().to_string()
 }
 
-async fn run_remove(args: DomainTargetArgs) -> Result<(), Error> {
-    let resp = remove_domain(&args).await?;
+fn render_remove_human(domain: &str, resp: &DeleteDomainResponse) -> String {
     if resp.deleted {
-        println!("Removed custom domain '{}'.", args.domain);
+        format!("Removed custom domain '{domain}'.")
     } else {
-        println!("Custom domain '{}' was not found.", args.domain);
+        format!("Custom domain '{domain}' was not found.")
     }
-    Ok(())
 }
 
 async fn add_domain(args: &DomainAddArgs) -> Result<RequestDomainResponse, Error> {
@@ -96,7 +116,7 @@ async fn add_domain(args: &DomainAddArgs) -> Result<RequestDomainResponse, Error
     };
     let resp = client
         .post(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .json(&payload)
         .send()
         .await
@@ -109,7 +129,7 @@ async fn verify_domain(args: &DomainTargetArgs) -> Result<VerifyDomainResponse, 
     let endpoint = format!("{server_base}/api/domains/{}/verify", args.domain);
     let resp = client
         .post(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .send()
         .await
         .map_err(|err| Error::Storage(format!("domain verify request failed: {err}")))?;
@@ -121,7 +141,7 @@ async fn list_domains(args: &DomainListArgs) -> Result<ListDomainsResponse, Erro
     let endpoint = format!("{server_base}/api/docs/{}/domains", args.slug);
     let resp = client
         .get(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .send()
         .await
         .map_err(|err| Error::Storage(format!("domain list request failed: {err}")))?;
@@ -133,7 +153,7 @@ async fn remove_domain(args: &DomainTargetArgs) -> Result<DeleteDomainResponse, 
     let endpoint = format!("{server_base}/api/domains/{}", args.domain);
     let resp = client
         .delete(&endpoint)
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .send()
         .await
         .map_err(|err| Error::Storage(format!("domain remove request failed: {err}")))?;

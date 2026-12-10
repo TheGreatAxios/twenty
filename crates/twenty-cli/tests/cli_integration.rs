@@ -24,7 +24,7 @@ fn secret(s: &str) -> SecretString {
 
 fn test_client(server_url: &str) -> ClientArgs {
     ClientArgs {
-        server: server_url.to_string(),
+        server: Some(server_url.to_string()),
         token: Some(secret(TEST_TOKEN)),
     }
 }
@@ -90,7 +90,6 @@ async fn verify_public_and_granted_push(
         private: false,
         signed: None,
         grants: vec![],
-        json: false,
     })
     .await
     .expect("push public");
@@ -127,7 +126,6 @@ async fn verify_public_and_granted_push(
         private: false,
         signed: None,
         grants: vec!["db={}".to_string()],
-        json: false,
     })
     .await
     .expect("push granted");
@@ -185,7 +183,6 @@ async fn verify_private_and_signed_push(
         private: true,
         signed: None,
         grants: vec![],
-        json: false,
     })
     .await
     .expect("push private");
@@ -219,7 +216,6 @@ async fn verify_private_and_signed_push(
         private: false,
         signed: Some(600),
         grants: vec![],
-        json: false,
     })
     .await
     .expect("push signed");
@@ -270,7 +266,6 @@ async fn verify_directory_push(
         private: false,
         signed: None,
         grants: vec![],
-        json: false,
     })
     .await
     .expect("push dir");
@@ -316,7 +311,7 @@ fn debug_redacts_secrets_in_cli_args() {
     let push_args = PushArgs {
         path: PathBuf::from("index.html"),
         client: ClientArgs {
-            server: "http://127.0.0.1:8787".to_string(),
+            server: Some("http://127.0.0.1:8787".to_string()),
             token: Some(secret("super-secret-push-token")),
         },
         slug: None,
@@ -324,7 +319,6 @@ fn debug_redacts_secrets_in_cli_args() {
         private: true,
         signed: None,
         grants: vec![],
-        json: false,
     };
     let push_dbg = format!("{push_args:?}");
     assert!(!push_dbg.contains("super-secret-push-token"));

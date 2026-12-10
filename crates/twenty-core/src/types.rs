@@ -18,6 +18,93 @@ pub enum Visibility {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Principal {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl Principal {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            scopes: None,
+        }
+    }
+
+    pub fn with_scopes(id: impl Into<String>, scopes: Vec<String>) -> Self {
+        Self {
+            id: id.into(),
+            scopes: Some(scopes),
+        }
+    }
+
+    pub fn allows_scope(&self, scope: &str) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(scopes) => scopes.iter().any(|s| s == "*" || s == scope),
+        }
+    }
+
+    pub fn allows_admin(&self) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(scopes) => scopes.iter().any(|s| s == "*" || s == "admin"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalInfo {
+    pub principal: String,
+    pub is_admin: bool,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedLinkResponse {
+    pub signed_url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRecord {
+    pub id: String,
+    pub name: String,
+    pub principal: String,
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedToken {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub principal: String,
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCodeRecord {
+    pub code_hash: String,
+    pub principal: String,
+    pub scopes: Vec<String>,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthTokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
+    pub principal: String,
+    pub scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +113,14 @@ pub struct MemberRecord {
     pub role: String,
     pub scopes: Vec<String>,
     pub created_at: i64,
+}
+
+impl MemberRecord {
+    pub fn allows_slug(&self, slug: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope == "*" || scope == slug)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +249,8 @@ pub struct PluginCall<'a> {
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub base_domain: String,
+    #[serde(default)]
+    pub root_host: Option<String>,
     pub signing_secret: SecretString,
     #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: u64,
@@ -167,15 +264,26 @@ impl ServiceConfig {
     pub fn new(base_domain: impl Into<String>, signing_secret: SecretString) -> Self {
         Self {
             base_domain: base_domain.into(),
+            root_host: None,
             signing_secret,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
         }
     }
 
     #[must_use]
+    pub fn with_root_host(mut self, root_host: impl Into<String>) -> Self {
+        self.root_host = Some(root_host.into());
+        self
+    }
+
+    #[must_use]
     pub fn with_max_upload_bytes(mut self, max_upload_bytes: u64) -> Self {
         self.max_upload_bytes = max_upload_bytes;
         self
+    }
+
+    pub fn effective_root_host(&self) -> &str {
+        self.root_host.as_deref().unwrap_or(&self.base_domain)
     }
 }
 

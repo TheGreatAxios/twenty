@@ -3,13 +3,14 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use twenty_core::{
-    parse_doh_txt_match, DomainVerifier, Error, KvStore, KvWriteOutcome, DEFAULT_DOH_ENDPOINT,
-    DOH_MAX_RESPONSE_BYTES,
+    parse_doh_txt_match, DomainVerifier, Error, KvStore, KvWriteOutcome, OAuthCodeRecord,
+    TokenRecord, TokenStore, DEFAULT_DOH_ENDPOINT, DOH_MAX_RESPONSE_BYTES,
 };
 use wasm_bindgen::JsValue;
 use worker::send::SendWrapper;
 use worker::{Fetch, Headers, Method, ObjectNamespace, Request, RequestInit, Stub, Url};
 
+const AUTH_DO_NAME: &str = "_auth";
 const DO_BASE_URL: &str = "https://artifact.internal";
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +39,31 @@ struct KvListItem {
 #[derive(Debug, Deserialize)]
 struct KvListResponse {
     items: Vec<KvListItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthLookupTokenResponse {
+    record: Option<TokenRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthListTokensResponse {
+    tokens: Vec<TokenRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthRevokeTokenResponse {
+    revoked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthRevokePrincipalTokensResponse {
+    revoked: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthConsumeOAuthCodeResponse {
+    record: Option<OAuthCodeRecord>,
 }
 
 fn build_url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String, Error> {
@@ -197,6 +223,97 @@ impl KvStore for ArtifactDoKvStore {
         let req = build_empty_request(Method::Delete, &url)?;
         let _ = self.send_do_request(slug, req).await?;
         Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl TokenStore for ArtifactDoKvStore {
+    async fn create_token(&self, token_hash: &str, record: &TokenRecord) -> Result<(), Error> {
+        let url = format!("{DO_BASE_URL}/auth/tokens/create");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "token_hash": token_hash, "record": record }),
+        )?;
+        let _ = self.send_do_request(AUTH_DO_NAME, req).await?;
+        Ok(())
+    }
+
+    async fn lookup_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, Error> {
+        let url = format!("{DO_BASE_URL}/auth/tokens/lookup");
+        let req = build_json_request(Method::Post, &url, &json!({ "token_hash": token_hash }))?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthLookupTokenResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO token lookup: {err}")))?;
+        Ok(parsed.record)
+    }
+
+    async fn list_tokens(&self) -> Result<Vec<TokenRecord>, Error> {
+        let url = format!("{DO_BASE_URL}/auth/tokens/list");
+        let req = build_empty_request(Method::Get, &url)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthListTokensResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO token list: {err}")))?;
+        Ok(parsed.tokens)
+    }
+
+    async fn revoke_token(&self, id: &str, revoked_at: i64) -> Result<bool, Error> {
+        let url = format!("{DO_BASE_URL}/auth/tokens/revoke");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "id": id, "revoked_at": revoked_at }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthRevokeTokenResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO token revoke: {err}")))?;
+        Ok(parsed.revoked)
+    }
+
+    async fn revoke_tokens_for_principal(
+        &self,
+        principal_email: &str,
+        revoked_at: i64,
+    ) -> Result<u64, Error> {
+        let url = format!("{DO_BASE_URL}/auth/tokens/revoke-principal");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "principal": principal_email, "revoked_at": revoked_at }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthRevokePrincipalTokensResponse =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                Error::Storage(format!("failed to decode DO principal token revoke: {err}"))
+            })?;
+        Ok(parsed.revoked)
+    }
+
+    async fn put_oauth_code(&self, code: &OAuthCodeRecord) -> Result<(), Error> {
+        let url = format!("{DO_BASE_URL}/auth/oauth/put");
+        let body = serde_json::to_value(code)
+            .map_err(|err| Error::Storage(format!("failed to encode oauth code: {err}")))?;
+        let req = build_json_request(Method::Post, &url, &body)?;
+        let _ = self.send_do_request(AUTH_DO_NAME, req).await?;
+        Ok(())
+    }
+
+    async fn consume_oauth_code(
+        &self,
+        code_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<OAuthCodeRecord>, Error> {
+        let url = format!("{DO_BASE_URL}/auth/oauth/consume");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "code_hash": code_hash, "now_unix": now_unix }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthConsumeOAuthCodeResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO oauth consume: {err}")))?;
+        Ok(parsed.record)
     }
 }
 

@@ -889,9 +889,7 @@ mod tests {
         let auth = || PluginContext {
             slug: Slug::try_from("slug-a").expect("slug"),
             owner: "owner@example.com".to_string(),
-            principal: Some(Principal {
-                id: "owner@example.com".to_string(),
-            }),
+            principal: Some(Principal::new("owner@example.com")),
             caller: CallerKind::Viewer,
             grant_policy: policy.clone(),
         };
@@ -932,9 +930,7 @@ mod tests {
         let non_owner = || PluginContext {
             slug: Slug::try_from("slug-a").expect("slug"),
             owner: "owner@example.com".to_string(),
-            principal: Some(Principal {
-                id: "other-member@example.com".to_string(),
-            }),
+            principal: Some(Principal::new("other-member@example.com")),
             caller: CallerKind::Viewer,
             grant_policy: policy.clone(),
         };
@@ -1049,9 +1045,7 @@ mod tests {
         let owner_ctx = || PluginContext {
             slug: Slug::try_from("slug-a").expect("slug"),
             owner: "owner@example.com".to_string(),
-            principal: Some(Principal {
-                id: "owner@example.com".to_string(),
-            }),
+            principal: Some(Principal::new("owner@example.com")),
             caller: CallerKind::Viewer,
             grant_policy: policy.clone(),
         };
@@ -1104,9 +1098,7 @@ mod tests {
         let owner_ctx = || PluginContext {
             slug: Slug::try_from("slug-a").expect("slug"),
             owner: "owner@example.com".to_string(),
-            principal: Some(Principal {
-                id: "owner@example.com".to_string(),
-            }),
+            principal: Some(Principal::new("owner@example.com")),
             caller: CallerKind::Viewer,
             grant_policy: policy.clone(),
         };

@@ -93,3 +93,9 @@ twenty domain verify docs.example.com
 twenty domain list my-app
 twenty domain remove docs.example.com
 ```
+
+## 5. Production hosting, email, and client isolation
+
+- **Zero-cost Cloudflare Free SSL:** Configure `TWENTY_ROOT_HOST` (such as `portal.example.com`) alongside `TWENTY_BASE_DOMAIN` (`example.com`) with a proxied wildcard DNS record (`* AAAA 100::`) so root and first-level `<slug>.example.com` hosts stay covered by `$0/mo` Cloudflare Free Universal SSL.
+- **Transactional email via Resend:** Wire `WorkerWebhookMailer` with `TWENTY_MAILER_URL=https://api.resend.com/emails`, `TWENTY_MAILER_TOKEN`, and `TWENTY_MAILER_FROM` for magic links and invites.
+- **Per-client scope isolation:** Restrict client accounts using `MemberRecord.scopes` so each invited client can open only their assigned slugs and receives `403 Forbidden` across other private spaces.

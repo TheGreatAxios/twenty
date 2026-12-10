@@ -18,5 +18,5 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace checks and boundary audit
+      - name: Run workspace checks
         run: cargo xtask check

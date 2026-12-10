@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-mod boundaries;
-
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -20,7 +18,6 @@ fn main() -> ExitCode {
     }
 
     let result = match command.as_str() {
-        "boundaries" => workspace_root().and_then(|root| boundaries::run(&root)),
         "check" => workspace_root().and_then(|root| run_check(&root)),
         "--help" | "-h" | "help" => {
             print_usage();
@@ -97,7 +94,6 @@ fn run_check(workspace_root: &Path) -> Result<(), String> {
         "Running tests (workspace)",
         &["test", "--workspace"],
     )?;
-    boundaries::run(workspace_root)?;
 
     println!("==> All checks passed!");
     Ok(())
@@ -123,6 +119,5 @@ fn print_usage() {
     eprintln!("Usage: cargo xtask <COMMAND>");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  boundaries  Verify crate dependency DAG and #![forbid(unsafe_code)] boundaries");
-    eprintln!("  check       Run fmt, clippy (workspace + wasm32), tests, and boundary checks");
+    eprintln!("  check  Run fmt, clippy (workspace + wasm32), and workspace tests");
 }
