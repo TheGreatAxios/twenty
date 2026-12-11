@@ -605,9 +605,8 @@ fn validate_oauth_redirect_uri(raw: &str) -> Result<String, Error> {
         || raw.contains('\\')
         || raw.contains('#')
         || raw.contains('@')
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || raw.contains('?')
+        || raw.bytes().any(|b| !b.is_ascii_graphic())
     {
         return Err(Error::InvalidInput(
             "redirect_uri contains disallowed characters".to_string(),
@@ -626,8 +625,9 @@ fn validate_oauth_redirect_uri(raw: &str) -> Result<String, Error> {
             "redirect_uri must include a host and port".to_string(),
         ));
     };
-    let host = normalize_host(authority.host());
-    if host != "127.0.0.1" && host != "[::1]" && host != "localhost" {
+    let raw_host = authority.host();
+    if raw_host != "127.0.0.1" && raw_host != "[::1]" && !raw_host.eq_ignore_ascii_case("localhost")
+    {
         return Err(Error::InvalidInput(
             "redirect_uri host must be 127.0.0.1, [::1], or localhost".to_string(),
         ));
@@ -637,6 +637,16 @@ fn validate_oauth_redirect_uri(raw: &str) -> Result<String, Error> {
             "redirect_uri must include a valid port".to_string(),
         ));
     };
+    let decoded_path = percent_decode_bytes(parsed.path(), false)?;
+    if decoded_path.bytes().any(|b| b.is_ascii_control())
+        || decoded_path.contains('\\')
+        || decoded_path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(Error::InvalidInput(
+            "redirect_uri path contains disallowed characters or traversal".to_string(),
+        ));
+    }
+    let host = raw_host.to_ascii_lowercase();
     Ok(format!("http://{host}:{port}"))
 }
 
@@ -3439,6 +3449,43 @@ mod tests {
             assert!(
                 !is_admin_asset_path(public_path).expect("valid public path"),
                 "expected non-admin path for {public_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_redirect_uri_rejects_trailing_dot_non_ascii_query_and_path_traversal() {
+        for (valid, expected_origin) in [
+            ("http://127.0.0.1:43210/cb", "http://127.0.0.1:43210"),
+            ("http://[::1]:54321/callback", "http://[::1]:54321"),
+            ("http://localhost:8080/cb", "http://localhost:8080"),
+            ("http://LOCALHOST:8080", "http://localhost:8080"),
+        ] {
+            assert_eq!(
+                validate_oauth_redirect_uri(valid).expect("valid loopback redirect_uri"),
+                expected_origin,
+                "unexpected origin for {valid}"
+            );
+        }
+
+        for invalid in [
+            "http://localhost.:80",
+            "http://127.0.0.1:80/\u{00e9}",
+            "http://127.0.0.1:80/../evil",
+            "http://127.0.0.1:80/%2e%2e/evil",
+            "http://127.0.0.1:80/%0d%0aSet-Cookie:a=b",
+            "http://127.0.0.1:80/cb?code=injected",
+            "http://127.0.0.1:80/cb#frag",
+            "http://127.0.0.1@evil.com:80/cb",
+            "http://127.0.0.1:0/cb",
+            "https://127.0.0.1:8080/cb",
+        ] {
+            let err =
+                validate_oauth_redirect_uri(invalid).expect_err("must reject invalid redirect_uri");
+            assert_eq!(
+                err.status_code(),
+                400,
+                "expected 400 for {invalid}, got {err}"
             );
         }
     }
