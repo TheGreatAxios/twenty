@@ -1,6 +1,6 @@
 [package]
 name = "twenty-cli"
-version = "0.3.0"
+version = "0.3.1"
 description = "CLI publisher and local workerd dev runner for twenty"
 homepage = "https://twenty.sh"
 readme = "../../README.md"
@@ -29,7 +29,7 @@ serde_json = "1"
 sha2 = "0.10"
 squelch = "0.1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
-twenty-core = { version = "0.3.0", path = "../twenty-core" }
+twenty-core = { version = "0.3.1", path = "../twenty-core" }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
