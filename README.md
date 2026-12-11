@@ -4,9 +4,11 @@ Self-hosted static site and micro-app host built on `workerd`. Inspired by Quick
 
 ## Quick Start
 
-Install the CLI and start a local `workerd` server:
+Install the CLI with Homebrew or Cargo, then start a local `workerd` server:
 
 ```bash
+brew install TheGreatAxios/tap/twenty
+# or
 cargo install twenty-cli
 
 twenty dev \
