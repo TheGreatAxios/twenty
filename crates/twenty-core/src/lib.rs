@@ -14,9 +14,9 @@ pub mod types;
 pub mod validate;
 
 pub use auth::{
-    format_session_cookie, sign_magic_link_token, sign_session_cookie, verify_magic_link_token,
-    verify_session_cookie, MagicLinkConfig, MailFuture, MailSender, DEFAULT_SESSION_TTL_SECS,
-    DEFAULT_TOKEN_TTL_SECS, SESSION_COOKIE_NAME,
+    format_clear_host_session_cookie, format_session_cookie, sign_magic_link_token,
+    sign_session_cookie, verify_magic_link_token, verify_session_cookie, MagicLinkConfig,
+    MailFuture, MailSender, DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS, SESSION_COOKIE_NAME,
 };
 pub use crypto::{
     constant_time_secret_eq, generate_api_token, generate_oauth_code, generate_token_id,

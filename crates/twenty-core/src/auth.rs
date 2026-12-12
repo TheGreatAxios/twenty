@@ -177,7 +177,22 @@ pub(crate) fn extract_session_cookie(headers: &[(String, String)]) -> Option<&st
     matched
 }
 
-pub fn format_session_cookie(value: &str, max_age: i64, secure: bool) -> String {
+pub fn format_session_cookie(
+    value: &str,
+    max_age: i64,
+    secure: bool,
+    domain: Option<&str>,
+) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{SESSION_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}")
+    let domain_attr = match domain {
+        Some(d) if !d.is_empty() => format!("; Domain=.{d}"),
+        _ => String::new(),
+    };
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}{domain_attr}"
+    )
+}
+
+pub fn format_clear_host_session_cookie(secure: bool) -> String {
+    format_session_cookie("", 0, secure, None)
 }

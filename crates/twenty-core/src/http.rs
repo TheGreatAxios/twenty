@@ -13,7 +13,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
-use crate::auth::{format_session_cookie, MagicLinkConfig, MailSender};
+use crate::auth::{
+    format_clear_host_session_cookie, format_session_cookie, MagicLinkConfig, MailSender,
+};
 use crate::crypto::{sign_oauth_csrf, verify_oauth_csrf, OAuthCsrfContext};
 use crate::service::Twenty;
 use crate::types::{Error, PublishRequest, ServeResponse, SignedQuery, DEFAULT_MAX_UPLOAD_BYTES};
@@ -504,8 +506,20 @@ async fn handle_magic_verify(
     };
     let (_principal, session_val) =
         run_compat(state.service().verify_magic_link(&query.token, config)).await?;
-    let secure = !is_localhost(state.base_domain());
-    let cookie = format_session_cookie(&session_val, config.session_ttl_secs, secure);
+    let base_domain = state.base_domain();
+    let is_local = is_localhost(base_domain);
+    let secure = !is_local;
+    let cookie_domain = if is_local {
+        None
+    } else {
+        Some(normalize_host(base_domain))
+    };
+    let cookie = format_session_cookie(
+        &session_val,
+        config.session_ttl_secs,
+        secure,
+        cookie_domain.as_deref(),
+    );
     let cookie_val = HeaderValue::from_str(&cookie)
         .map_err(|_| Error::InvalidConfig("invalid session cookie header".to_string()))?;
 
@@ -517,7 +531,7 @@ async fn handle_magic_verify(
     let location_val =
         HeaderValue::from_str(redirect).unwrap_or_else(|_| HeaderValue::from_static("/"));
 
-    Ok((
+    let mut resp = (
         StatusCode::FOUND,
         [
             (header::SET_COOKIE, cookie_val),
@@ -528,7 +542,16 @@ async fn handle_magic_verify(
             ),
         ],
     )
-        .into_response())
+        .into_response();
+
+    if cookie_domain.is_some() {
+        let clear_host = format_clear_host_session_cookie(secure);
+        let clear_val = HeaderValue::from_str(&clear_host)
+            .map_err(|_| Error::InvalidConfig("invalid clear cookie header".to_string()))?;
+        resp.headers_mut().append(header::SET_COOKIE, clear_val);
+    }
+
+    Ok(resp)
 }
 
 async fn handle_admin_list_members(
@@ -1615,5 +1638,80 @@ mod tests {
 
         // Empty prefix list protects nothing
         assert!(!path_matches_protected_prefixes("/data/items.js", &[]));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn magic_verify_sets_domain_and_clears_host_cookie_off_localhost() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::auth::{
+            sign_magic_link_token, MagicLinkConfig, DEFAULT_SESSION_TTL_SECS,
+            DEFAULT_TOKEN_TTL_SECS,
+        };
+        use crate::memory::{fixed_clock, InMemoryAssets, InMemoryState};
+        use crate::service::Twenty;
+        use crate::types::ServiceConfig;
+        use crate::validate::{Email, SecretString};
+
+        use super::{build_router, HttpOptions};
+
+        async fn verify_set_cookies(base_domain: &str, root_host: &str) -> Vec<String> {
+            let (_now, clock) = fixed_clock(1_700_000_000);
+            let secret =
+                SecretString::new("test-signing-secret-at-least-32-bytes").expect("secret");
+            let email = Email::try_from("admin@example.com").expect("email");
+            let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+            let service = Twenty::new(
+                config,
+                Arc::new(InMemoryAssets::new()),
+                Arc::new(InMemoryState::new()),
+                clock,
+            )
+            .expect("service")
+            .with_admins(vec![email.clone()]);
+            let opts = HttpOptions::new().with_magic_link(MagicLinkConfig {
+                signing_secret: secret.clone(),
+                base_url: format!("https://{root_host}"),
+                token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+                session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+            });
+            let app = build_router(Arc::new(service), opts);
+            let token = sign_magic_link_token(&secret, &email, 1_700_000_900).expect("token");
+            let req = Request::builder()
+                .uri(format!("/api/auth/verify?token={token}"))
+                .header(header::HOST, root_host)
+                .body(Body::empty())
+                .expect("req");
+            let resp = app.oneshot(req).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::FOUND);
+            resp.headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().expect("cookie header").to_string())
+                .collect()
+        }
+
+        let prod_cookies = verify_set_cookies("example.com", "portal.example.com").await;
+        assert_eq!(prod_cookies.len(), 2);
+        assert!(prod_cookies.iter().any(|c| {
+            c.starts_with("twenty_session=")
+                && c.contains("; Domain=.example.com")
+                && c.contains("; Secure")
+                && !c.contains("Max-Age=0")
+        }));
+        assert!(prod_cookies.iter().any(|c| {
+            c == "twenty_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        }));
+
+        let local_cookies = verify_set_cookies("localhost", "localhost").await;
+        assert_eq!(local_cookies.len(), 1);
+        assert!(local_cookies.iter().all(|c| {
+            c.starts_with("twenty_session=") && !c.contains("Domain=") && !c.contains("; Secure")
+        }));
     }
 }
