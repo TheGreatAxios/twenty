@@ -154,6 +154,7 @@ pub fn verify_pkce_s256(code_verifier: &str, code_challenge: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct OAuthCsrfContext<'a> {
     pub principal: &'a str,
+    pub client_id: &'a str,
     pub state: &'a str,
     pub code_challenge: &'a str,
     pub redirect_uri: &'a str,
@@ -168,6 +169,8 @@ fn oauth_csrf_mac(
         .map_err(|_| Error::InvalidConfig("failed to initialize HMAC key".to_string()))?;
     mac.update(OAUTH_CSRF_HMAC_PREFIX.as_bytes());
     mac.update(ctx.principal.as_bytes());
+    mac.update(b"\0");
+    mac.update(ctx.client_id.as_bytes());
     mac.update(b"\0");
     mac.update(ctx.state.as_bytes());
     mac.update(b"\0");
@@ -263,6 +266,7 @@ mod tests {
         let secret = SecretString::new("test-signing-secret-32-bytes-long").expect("secret");
         let ctx = OAuthCsrfContext {
             principal: "alice@example.com",
+            client_id: "twenty-cli",
             state: "state-1",
             code_challenge: "challenge-1",
             redirect_uri: "http://127.0.0.1:8787/cb",

@@ -87,9 +87,15 @@ pub struct MintedToken {
     pub expires_at: Option<i64>,
 }
 
+fn default_oauth_client_id() -> String {
+    "twenty-cli".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthCodeRecord {
     pub code_hash: String,
+    #[serde(default = "default_oauth_client_id")]
+    pub client_id: String,
     pub principal: String,
     pub scopes: Vec<String>,
     pub redirect_uri: String,

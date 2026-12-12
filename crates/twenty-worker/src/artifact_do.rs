@@ -107,6 +107,7 @@ impl SqlTokenRow {
 #[derive(Debug, Deserialize)]
 struct SqlOAuthCodeRow {
     code_hash: String,
+    client_id: String,
     principal: String,
     scopes_json: String,
     redirect_uri: String,
@@ -115,12 +116,18 @@ struct SqlOAuthCodeRow {
     expires_at: i64,
 }
 
+#[derive(Debug, Deserialize)]
+struct SqlTableInfoRow {
+    name: String,
+}
+
 impl SqlOAuthCodeRow {
     fn into_record(self) -> Result<OAuthCodeRecord> {
         let scopes: Vec<String> = serde_json::from_str(&self.scopes_json)
             .map_err(|err| worker::Error::RustError(format!("corrupt oauth scopes JSON: {err}")))?;
         Ok(OAuthCodeRecord {
             code_hash: self.code_hash,
+            client_id: self.client_id,
             principal: self.principal,
             scopes,
             redirect_uri: self.redirect_uri,
@@ -446,6 +453,7 @@ impl ArtifactDO {
         sql.exec(
             "CREATE TABLE IF NOT EXISTS oauth_codes (
                 code_hash TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL DEFAULT 'twenty-cli',
                 principal TEXT NOT NULL,
                 scopes_json TEXT NOT NULL,
                 redirect_uri TEXT NOT NULL,
@@ -455,6 +463,15 @@ impl ArtifactDO {
             )",
             None,
         )?;
+        let cols: Vec<SqlTableInfoRow> = sql
+            .exec("PRAGMA table_info(oauth_codes)", None)?
+            .to_array()?;
+        if !cols.iter().any(|col| col.name == "client_id") {
+            sql.exec(
+                "ALTER TABLE oauth_codes ADD COLUMN client_id TEXT NOT NULL DEFAULT 'twenty-cli'",
+                None,
+            )?;
+        }
         Ok(())
     }
 
@@ -592,10 +609,11 @@ impl ArtifactDO {
             vec![SqlStorageValue::from(code.created_at)],
         )?;
         sql.exec(
-            "INSERT INTO oauth_codes (code_hash, principal, scopes_json, redirect_uri, code_challenge, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO oauth_codes (code_hash, client_id, principal, scopes_json, redirect_uri, code_challenge, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 SqlStorageValue::from(code.code_hash),
+                SqlStorageValue::from(code.client_id),
                 SqlStorageValue::from(code.principal),
                 SqlStorageValue::from(scopes_json),
                 SqlStorageValue::from(code.redirect_uri),
@@ -617,7 +635,7 @@ impl ArtifactDO {
         // Synchronous SELECT + DELETE with no await between them guarantees atomic single-use burn.
         let rows: Vec<SqlOAuthCodeRow> = sql
             .exec(
-                "SELECT code_hash, principal, scopes_json, redirect_uri, code_challenge, created_at, expires_at
+                "SELECT code_hash, client_id, principal, scopes_json, redirect_uri, code_challenge, created_at, expires_at
                  FROM oauth_codes WHERE code_hash = ? LIMIT 1",
                 vec![SqlStorageValue::from(body.code_hash.clone())],
             )?

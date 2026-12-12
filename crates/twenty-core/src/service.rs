@@ -885,6 +885,7 @@ impl Twenty {
     pub async fn oauth_create_code(
         &self,
         headers: &[(String, String)],
+        client_id: &str,
         redirect_uri: &str,
         code_challenge: &str,
     ) -> Result<String, Error> {
@@ -900,6 +901,7 @@ impl Twenty {
         let code_hash = hash_oauth_code(&self.config.signing_secret, &raw_code)?;
         let record = OAuthCodeRecord {
             code_hash,
+            client_id: client_id.to_string(),
             principal: principal.id,
             scopes,
             redirect_uri: redirect_uri.to_string(),
@@ -916,6 +918,7 @@ impl Twenty {
         code: &str,
         code_verifier: &str,
         redirect_uri: &str,
+        client_id: Option<&str>,
     ) -> Result<OAuthTokenResponse, Error> {
         let tokens = self.require_tokens()?;
         let now_unix = self.clock.now_unix();
@@ -926,6 +929,13 @@ impl Twenty {
             ));
         };
 
+        if let Some(expected_client_id) = client_id {
+            if record.client_id != expected_client_id {
+                return Err(Error::Unauthorized(
+                    "authorization code client_id mismatch".to_string(),
+                ));
+            }
+        }
         if record.redirect_uri != redirect_uri {
             return Err(Error::Unauthorized(
                 "authorization code redirect_uri mismatch".to_string(),
@@ -943,9 +953,14 @@ impl Twenty {
         let id = generate_token_id()?;
         let raw_token = generate_api_token()?;
         let token_hash = hash_api_token(&self.config.signing_secret, &raw_token)?;
+        let token_name = if record.client_id.is_empty() {
+            "twenty-cli".to_string()
+        } else {
+            record.client_id.clone()
+        };
         let token_record = TokenRecord {
             id,
-            name: "twenty-cli".to_string(),
+            name: token_name,
             principal: record.principal.clone(),
             scopes: record.scopes.clone(),
             created_at: now_unix,
@@ -1844,7 +1859,12 @@ mod tests {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let redirect_uri = "http://127.0.0.1:41234/callback";
         let code = svc
-            .oauth_create_code(&auth_header("member-token"), redirect_uri, &challenge)
+            .oauth_create_code(
+                &auth_header("member-token"),
+                "twenty-cli",
+                redirect_uri,
+                &challenge,
+            )
             .await
             .expect("create oauth code");
 
@@ -1855,7 +1875,7 @@ mod tests {
         assert!(removed);
 
         let err = svc
-            .oauth_exchange_code(&code, verifier, redirect_uri)
+            .oauth_exchange_code(&code, verifier, redirect_uri, Some("twenty-cli"))
             .await
             .expect_err("removed member oauth code must not be exchangeable");
         assert_eq!(err.status_code(), 401);

@@ -24,7 +24,6 @@ const DOMAIN_ALLOW_HEADER: &str = "x-twenty-domain-allow";
 const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 const JSON_CONTENT_TYPE: &str = "application/json";
-const OAUTH_CLI_CLIENT_ID: &str = "twenty-cli";
 const OAUTH_CONSENT_CSS: &str = r#":root { color-scheme: light; }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #fbfbfd; color: #1d1d1f; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
@@ -270,6 +269,8 @@ struct OAuthTokenRequest {
     code: String,
     code_verifier: String,
     redirect_uri: String,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 fn default_member_role() -> String {
@@ -650,6 +651,42 @@ fn validate_oauth_redirect_uri(raw: &str) -> Result<String, Error> {
     Ok(format!("http://{host}:{port}"))
 }
 
+fn validate_oauth_client_id(client_id: &str) -> Result<&str, Error> {
+    let bytes = client_id.as_bytes();
+    if !(2..=32).contains(&bytes.len()) {
+        return Err(Error::InvalidInput(
+            "client_id must be 2 to 32 lowercase alphanumeric or hyphen characters".to_string(),
+        ));
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return Err(Error::InvalidInput("client_id is empty".to_string()));
+    };
+    if !is_alnum(first) || !is_alnum(last) {
+        return Err(Error::InvalidInput(
+            "client_id must start and end with a lowercase letter or digit".to_string(),
+        ));
+    }
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_hyphen {
+                return Err(Error::InvalidInput(
+                    "client_id must not contain consecutive hyphens".to_string(),
+                ));
+            }
+            prev_hyphen = true;
+        } else if is_alnum(b) {
+            prev_hyphen = false;
+        } else {
+            return Err(Error::InvalidInput(
+                "client_id contains disallowed characters".to_string(),
+            ));
+        }
+    }
+    Ok(client_id)
+}
+
 fn validate_oauth_authorize_params(
     client_id: &str,
     redirect_uri: &str,
@@ -657,11 +694,7 @@ fn validate_oauth_authorize_params(
     code_challenge_method: &str,
     state: &str,
 ) -> Result<String, Error> {
-    if client_id != OAUTH_CLI_CLIENT_ID {
-        return Err(Error::InvalidInput(format!(
-            "unsupported client_id '{client_id}'"
-        )));
-    }
+    validate_oauth_client_id(client_id)?;
     let loopback_origin = validate_oauth_redirect_uri(redirect_uri)?;
     if code_challenge_method != "S256" {
         return Err(Error::InvalidInput(
@@ -863,13 +896,13 @@ fn render_oauth_consent_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Authorize twenty CLI</title>
+<title>Authorize {client_id}</title>
 <style>{OAUTH_CONSENT_CSS}</style>
 </head>
 <body>
 <main>
-  <h1>Authorize twenty CLI</h1>
-  <p>This grants your local twenty CLI a revocable access token for this account.</p>
+  <h1>Authorize {client_id}</h1>
+  <p>This grants {client_id} a revocable access token for this account.</p>
   <div class="account">{email}</div>
   <form method="POST" action="/api/oauth/authorize">
     <input type="hidden" name="client_id" value="{client_id}">
@@ -922,6 +955,7 @@ async fn handle_oauth_authorize_get(
         &state.service().config().signing_secret,
         OAuthCsrfContext {
             principal: &principal.id,
+            client_id: &query.client_id,
             state: &query.state,
             code_challenge: &query.code_challenge,
             redirect_uri: &query.redirect_uri,
@@ -981,6 +1015,7 @@ async fn handle_oauth_authorize_post(
         &form.csrf_token,
         OAuthCsrfContext {
             principal: &principal.id,
+            client_id: &form.client_id,
             state: &form.state,
             code_challenge: &form.code_challenge,
             redirect_uri: &form.redirect_uri,
@@ -993,6 +1028,7 @@ async fn handle_oauth_authorize_post(
 
     let code = run_compat(state.service().oauth_create_code(
         &header_pairs,
+        &form.client_id,
         &form.redirect_uri,
         &form.code_challenge,
     ))
@@ -1038,11 +1074,15 @@ async fn handle_oauth_token(
             Error::InvalidInput("grant_type must be authorization_code".to_string()).into(),
         );
     }
+    if let Some(ref client_id) = req.client_id {
+        validate_oauth_client_id(client_id)?;
+    }
     validate_oauth_redirect_uri(&req.redirect_uri)?;
     let resp = run_compat(state.service().oauth_exchange_code(
         &req.code,
         &req.code_verifier,
         &req.redirect_uri,
+        req.client_id.as_deref(),
     ))
     .await?;
     Ok((
@@ -3268,6 +3308,134 @@ mod tests {
         let (me_st, _) =
             send_test_req(&app, Method::GET, "/api/me", root, Some(&bearer), None).await;
         assert_eq!(me_st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oauth_authorize_rejects_invalid_client_ids() {
+        use http::Method;
+
+        let (app, _) = build_v030_test_app().await;
+        let root = "portal.example.com";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let encoded_redirect = percent_encode("http://127.0.0.1:49152/cb");
+
+        for bad in [
+            "",
+            "a",
+            "../evil",
+            "<script>",
+            "UPPER",
+            "a--b",
+            "-lead",
+            "trail-",
+            "has space",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let uri = format!(
+                "/api/oauth/authorize?client_id={}&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&state=abc123",
+                percent_encode(bad),
+            );
+            let (st, _) = send_test_req(&app, Method::GET, &uri, root, None, None).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "must reject '{bad}'");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_pkce_accepts_spur_cli_and_names_token() {
+        use axum::body::Body;
+        use http::{Method, Request};
+        use serde_json::Value as JsonValue;
+        use tower::ServiceExt;
+
+        let (app, _) = build_v030_test_app().await;
+        let root = "portal.example.com";
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let redirect_uri = "http://127.0.0.1:49152/cb";
+        let encoded_redirect = percent_encode(redirect_uri);
+        let auth_uri = format!(
+            "/api/oauth/authorize?client_id=spur-cli&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&state=spur123",
+        );
+
+        let (consent_st, html_bytes) = send_test_req(
+            &app,
+            Method::GET,
+            &auth_uri,
+            root,
+            Some("Bearer admin-token"),
+            None,
+        )
+        .await;
+        assert_eq!(consent_st, StatusCode::OK);
+        let html = String::from_utf8(html_bytes).expect("utf8");
+        assert!(html.contains("<h1>Authorize spur-cli</h1>"));
+        assert_eq!(extract_hidden_input(&html, "client_id"), "spur-cli");
+        let csrf_token = extract_hidden_input(&html, "csrf_token");
+
+        let form_body = format!(
+            "client_id=spur-cli&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&state=spur123&csrf_token={}",
+            percent_encode(&csrf_token),
+        );
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/oauth/authorize")
+            .header(header::HOST, root)
+            .header(header::AUTHORIZATION, "Bearer admin-token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form_body))
+            .expect("req");
+        let post_resp = app.clone().oneshot(post_req).await.expect("resp");
+        assert_eq!(post_resp.status(), StatusCode::FOUND);
+        let code = post_resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|loc| loc.split_once("code="))
+            .and_then(|(_, rest)| rest.split_once('&'))
+            .map(|(c, _)| c)
+            .expect("code");
+
+        let exchange_body = json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri,
+            "client_id": "spur-cli",
+        })
+        .to_string();
+        let (tok_st, tok_body) = send_test_req(
+            &app,
+            Method::POST,
+            "/api/oauth/token",
+            root,
+            None,
+            Some(&exchange_body),
+        )
+        .await;
+        assert_eq!(tok_st, StatusCode::OK);
+        let tok_json: JsonValue = serde_json::from_slice(&tok_body).expect("tok json");
+        assert!(tok_json
+            .get("access_token")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|t| t.starts_with("tw_")));
+
+        let (tokens_st, tokens_body) = send_test_req(
+            &app,
+            Method::GET,
+            "/api/admin/tokens",
+            root,
+            Some("Bearer admin-token"),
+            None,
+        )
+        .await;
+        assert_eq!(tokens_st, StatusCode::OK);
+        let tokens_json: JsonValue = serde_json::from_slice(&tokens_body).expect("tokens json");
+        assert!(tokens_json
+            .get("tokens")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|t| t.get("name") == Some(&json!("spur-cli")))));
     }
 
     #[tokio::test]
