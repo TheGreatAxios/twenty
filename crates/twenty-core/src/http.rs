@@ -1363,6 +1363,82 @@ pub fn percent_decode_form(input: &str) -> Result<String, Error> {
     percent_decode_bytes(input, true)
 }
 
+/// Parses a comma-separated list of protected URL path prefixes (for example `"/data/,/internal/"`).
+///
+/// Each non-empty trimmed entry is normalized with a leading `/` and without trailing slashes,
+/// except `"/"` itself which protects all paths.
+pub fn parse_protected_prefixes(raw: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stripped = trimmed.trim_matches('/');
+        let normalized = if stripped.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{stripped}")
+        };
+        if !prefixes.contains(&normalized) {
+            prefixes.push(normalized);
+        }
+    }
+    prefixes
+}
+
+/// Returns `true` when `raw_path` matches a normalized protected prefix, or when `prefixes`
+/// is non-empty and the path contains traversal (`..`), backslashes, control characters, or
+/// malformed/double-encoded percent escapes (failing closed).
+pub fn path_matches_protected_prefixes(raw_path: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    if raw_path.contains('\\') || raw_path.bytes().any(|b| b.is_ascii_control()) {
+        return true;
+    }
+    let Ok(decoded) = percent_decode_bytes(raw_path, false) else {
+        return true;
+    };
+    if decoded.contains('\\') || decoded.bytes().any(|b| b.is_ascii_control()) {
+        return true;
+    }
+    if decoded.contains('%') {
+        let Ok(twice) = percent_decode_bytes(&decoded, false) else {
+            return true;
+        };
+        if twice != decoded {
+            return true;
+        }
+    }
+    if raw_path.split('/').any(|seg| seg == "..") || decoded.split('/').any(|seg| seg == "..") {
+        return true;
+    }
+    let segments: Vec<&str> = decoded
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let canonical = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    let canonical_lower = canonical.to_ascii_lowercase();
+    for prefix in prefixes {
+        if prefix == "/" {
+            return true;
+        }
+        let prefix_lower = prefix.to_ascii_lowercase();
+        if canonical_lower
+            .strip_prefix(&prefix_lower)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_oauth_authorize_post(
     headers: &HeaderMap,
     body: &[u8],
@@ -1477,4 +1553,67 @@ fn render_oauth_consent_html(
 </body>
 </html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_protected_prefixes, path_matches_protected_prefixes};
+
+    #[test]
+    fn protected_prefixes_normalize_match_and_fail_closed_on_tricks() {
+        let prefixes =
+            parse_protected_prefixes(" /data/ , internal , /private/reports/ , , /data ");
+        assert_eq!(prefixes, vec!["/data", "/internal", "/private/reports"]);
+
+        // Exact segment match (with and without trailing slash)
+        assert!(path_matches_protected_prefixes("/data", &prefixes));
+        assert!(path_matches_protected_prefixes("/data/", &prefixes));
+        assert!(path_matches_protected_prefixes("/internal", &prefixes));
+
+        // Subpath match
+        assert!(path_matches_protected_prefixes("/data/items.js", &prefixes));
+        assert!(path_matches_protected_prefixes(
+            "/private/reports/q1.json",
+            &prefixes
+        ));
+
+        // Non-matching public paths (including sibling prefix boundary)
+        assert!(!path_matches_protected_prefixes("/", &prefixes));
+        assert!(!path_matches_protected_prefixes("/index.html", &prefixes));
+        assert!(!path_matches_protected_prefixes(
+            "/assets/my%20app.js",
+            &prefixes
+        ));
+        assert!(!path_matches_protected_prefixes(
+            "/database/public.js",
+            &prefixes
+        ));
+
+        // Traversal, percent-encoding, double-encoding, and case tricks fail closed
+        assert!(path_matches_protected_prefixes(
+            "/public/../data/items.js",
+            &prefixes
+        ));
+        assert!(path_matches_protected_prefixes(
+            "/%64ata/items.js",
+            &prefixes
+        ));
+        assert!(path_matches_protected_prefixes(
+            "/data%2fitems.js",
+            &prefixes
+        ));
+        assert!(path_matches_protected_prefixes(
+            "/%2564ata/items.js",
+            &prefixes
+        ));
+        assert!(path_matches_protected_prefixes(
+            "//data/./items.js",
+            &prefixes
+        ));
+        assert!(path_matches_protected_prefixes("/DATA/items.js", &prefixes));
+        assert!(path_matches_protected_prefixes("/data/%ZZ", &prefixes));
+
+        // Empty prefix list protects nothing
+        assert!(!path_matches_protected_prefixes("/data/items.js", &[]));
+    }
 }

@@ -25,8 +25,8 @@ pub use crypto::{
 };
 pub use db::{validate_identifier, CollectionItem, CollectionMode};
 pub use http::{
-    build_router, extract_normalized_host, normalize_host, percent_decode_form, percent_encode,
-    HttpOptions,
+    build_router, extract_normalized_host, normalize_host, parse_protected_prefixes,
+    path_matches_protected_prefixes, percent_decode_form, percent_encode, HttpOptions,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use memory::system_clock;

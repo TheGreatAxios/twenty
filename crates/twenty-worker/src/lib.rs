@@ -10,12 +10,14 @@ mod r2;
 use std::sync::Arc;
 
 use axum::body::Body as AxumBody;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response as AxumResponse;
 use tower_service::Service;
 use twenty_core::{
-    build_router, extract_normalized_host, normalize_host, ClockFn, DynAssetStore, DynStateStore,
-    Email, HttpOptions, MagicLinkConfig, SecretString, ServiceConfig, Twenty,
-    DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS,
+    build_router, extract_normalized_host, normalize_host, parse_protected_prefixes,
+    path_matches_protected_prefixes, ClockFn, DynAssetStore, DynStateStore, Email, HttpOptions,
+    MagicLinkConfig, SecretString, ServiceConfig, Twenty, DEFAULT_SESSION_TTL_SECS,
+    DEFAULT_TOKEN_TTL_SECS,
 };
 use worker::{event, Context, Date, Env, Error as WorkerError, HttpRequest, Result};
 
@@ -33,6 +35,7 @@ const ENV_BASE_URL: &str = "TWENTY_BASE_URL";
 const ENV_MAILER_FROM: &str = "TWENTY_MAILER_FROM";
 const ENV_MAILER_TOKEN: &str = "TWENTY_MAILER_TOKEN";
 const ENV_MAILER_URL: &str = "TWENTY_MAILER_URL";
+const ENV_PROTECTED_PREFIXES: &str = "TWENTY_PROTECTED_PREFIXES";
 const ENV_ROOT_HOST: &str = "TWENTY_ROOT_HOST";
 const ENV_SIGNING_SECRET: &str = "TWENTY_SIGNING_SECRET";
 const ENV_TOKEN: &str = "TWENTY_TOKEN";
@@ -98,17 +101,40 @@ fn should_serve_static_asset(req: &HttpRequest, root_host: &str) -> bool {
         .is_some_and(|host| is_root_asset_host(&host, root_host))
 }
 
-fn build_worker_router(
+fn collect_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if let Ok(val) = value.to_str() {
+            out.push((name.as_str().to_string(), val.to_string()));
+        }
+    }
+    out
+}
+
+fn protected_error_response(status: StatusCode, message: &str) -> AxumResponse {
+    let body = serde_json::json!({ "error": message }).to_string();
+    AxumResponse::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        )
+        .body(AxumBody::from(body))
+        .unwrap_or_else(|_| AxumResponse::new(AxumBody::empty()))
+}
+
+fn build_worker_service(
     env: &Env,
     base_domain: String,
     root_host: Option<String>,
-) -> Result<axum::Router> {
+) -> Result<(Twenty, SecretString)> {
     let token = read_secret_or_var(env, ENV_TOKEN)?;
     let signing_secret = read_secret_or_var(env, ENV_SIGNING_SECRET)?;
     let admins = parse_admins(env)?;
-    let effective_root_host = root_host.as_deref().unwrap_or(&base_domain);
-    let base_url = read_optional_var(env, ENV_BASE_URL)
-        .unwrap_or_else(|| format!("https://{effective_root_host}"));
 
     let bucket = env.bucket(ARTIFACTS_BUCKET_BINDING)?;
     let legacy_bucket = env.bucket(ARTIFACTS_BUCKET_BINDING)?;
@@ -133,6 +159,19 @@ fn build_worker_router(
         .map_err(|err| WorkerError::RustError(err.to_string()))?
         .with_admins(admins)
         .with_static_token(token, owner_principal);
+
+    Ok((service, signing_secret))
+}
+
+fn build_worker_router(
+    env: &Env,
+    base_domain: String,
+    root_host: Option<String>,
+) -> Result<axum::Router> {
+    let effective_root_host = root_host.as_deref().unwrap_or(&base_domain).to_string();
+    let base_url = read_optional_var(env, ENV_BASE_URL)
+        .unwrap_or_else(|| format!("https://{effective_root_host}"));
+    let (service, signing_secret) = build_worker_service(env, base_domain, root_host)?;
 
     let mut opts = HttpOptions::new().with_magic_link(MagicLinkConfig {
         signing_secret,
@@ -169,7 +208,42 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<AxumResponse
 
     if should_serve_static_asset(&req, effective_root_host) {
         if let Ok(assets) = env.assets(ASSETS_BINDING) {
-            return Ok(assets.fetch_request(req).await?.map(AxumBody::new));
+            let protected_prefixes = read_optional_var(&env, ENV_PROTECTED_PREFIXES)
+                .map(|raw| parse_protected_prefixes(&raw))
+                .unwrap_or_default();
+            let is_protected =
+                path_matches_protected_prefixes(req.uri().path(), &protected_prefixes);
+            if is_protected {
+                let (service, _) = build_worker_service(&env, base_domain, root_host)?;
+                let header_pairs = collect_request_headers(req.headers());
+                let principal = service
+                    .identify_principal(&header_pairs)
+                    .await
+                    .map_err(|err| WorkerError::RustError(err.to_string()))?;
+                match principal {
+                    None => {
+                        return Ok(protected_error_response(
+                            StatusCode::UNAUTHORIZED,
+                            "authentication required",
+                        ));
+                    }
+                    Some(principal) if !service.is_admin_principal(&principal) => {
+                        return Ok(protected_error_response(
+                            StatusCode::FORBIDDEN,
+                            "admin access required",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            let mut resp = assets.fetch_request(req).await?.map(AxumBody::new);
+            if is_protected {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            }
+            return Ok(resp);
         }
     }
 
