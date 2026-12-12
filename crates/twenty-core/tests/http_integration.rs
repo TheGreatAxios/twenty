@@ -770,6 +770,15 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
+    let admin_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_cookie(
+            &secret,
+            &Email::try_from(ADMIN_EMAIL).expect("admin email"),
+            now.load(Ordering::Relaxed) + 3600,
+        )
+        .expect("cookie")
+    );
     let member_cookie = format!(
         "{SESSION_COOKIE_NAME}={}",
         sign_session_cookie(
@@ -780,8 +789,19 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         .expect("cookie")
     );
 
-    // Before enrollment: /api/me reports mfa_enrolled = false.
-    let (status, _, body) = send_json(
+    // Unauthenticated /api/me returns 401 with Cache-Control: no-store.
+    let (status, headers, _) =
+        send_json(&router, Method::GET, root_host, "/api/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Before enrollment: /api/me reports mfa_enrolled = false and Cache-Control: no-store.
+    let (status, headers, body) = send_json(
         &router,
         Method::GET,
         root_host,
@@ -791,19 +811,25 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let me: JsonValue = serde_json::from_slice(&body).expect("me");
     assert_eq!(
         me.get("mfa_enrolled").and_then(JsonValue::as_bool),
         Some(false)
     );
 
-    // Request registration options for admin.
+    // Request registration options for admin (requires browser session cookie).
     let (status, headers, body) = send_json(
         &router,
         Method::POST,
         root_host,
         "/api/auth/passkey/register/options",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -856,7 +882,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/verify",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         Some(json!({
             "id": admin_cred_b64,
             "type": "public-key",
@@ -876,7 +902,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/options",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -900,7 +926,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/verify",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         Some(json!({
             "id": admin_cred_b64,
             "rawId": admin_cred_b64,
@@ -929,7 +955,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/verify",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         Some(json!({
             "id": admin_cred_b64,
             "type": "public-key",
@@ -948,7 +974,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/options",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -971,7 +997,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::POST,
         root_host,
         "/api/auth/passkey/register/verify",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         Some(json!({
             "id": admin_cred_b64,
             "type": "public-key",
@@ -1006,7 +1032,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::GET,
         root_host,
         "/api/auth/passkeys",
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -1286,7 +1312,8 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Removed member's valid passkey assertion MUST be rejected with 403 Forbidden!
+    // Removed member's passkey was wiped on removal -> rejected with 401 Unauthorized,
+    // and remains wiped even if the member is later re-invited.
     let ch = fetch_login_challenge(&router, root_host).await;
     let (cd, ad, sig) = build_test_assertion(base_domain, 0x05, 1, &ch, &origin, &member_key);
     let (status, _, _) = send_json(
@@ -1301,7 +1328,34 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/admin/members",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "email": MEMBER_EMAIL, "role": "member", "scopes": ["*"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion(base_domain, 0x05, 2, &ch, &origin, &member_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": member_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Admin deletes own passkey -> /api/me returns mfa_enrolled = false again.
     let (status, headers, body) = send_json(
@@ -1309,7 +1363,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         Method::DELETE,
         root_host,
         &format!("/api/auth/passkeys/{admin_cred_b64}"),
-        Some(ADMIN_TOKEN),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -1343,4 +1397,109 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
             .and_then(JsonValue::as_bool),
         Some(false)
     );
+}
+
+#[tokio::test]
+async fn passkey_management_rejects_bearer_tokens() {
+    let (_now, clock) = fixed_clock(1_700_000_000);
+    let assets = Arc::new(InMemoryAssets::new());
+    let state = Arc::new(InMemoryState::new());
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+
+    let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+    let service = Twenty::new(config, assets, state, clock)
+        .expect("service")
+        .with_admins(vec![Email::try_from(ADMIN_EMAIL).expect("admin email")])
+        .with_static_token(SecretString::new(ADMIN_TOKEN).expect("token"), ADMIN_EMAIL);
+    let router = build_router(Arc::new(service), HttpOptions::new());
+
+    // Mint a scoped Bearer token and an unscoped Bearer token via admin API.
+    let (status, _, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/admin/tokens",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "name": "ci-scoped", "scopes": ["my-app"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let scoped_token = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("token")
+        .and_then(JsonValue::as_str)
+        .expect("scoped token")
+        .to_string();
+
+    let (status, _, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/admin/tokens",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "name": "cli-unscoped", "scopes": ["*"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unscoped_token = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("token")
+        .and_then(JsonValue::as_str)
+        .expect("unscoped token")
+        .to_string();
+
+    for bearer in [ADMIN_TOKEN, scoped_token.as_str(), unscoped_token.as_str()] {
+        let (status, _, _) = send_json(
+            &router,
+            Method::POST,
+            root_host,
+            "/api/auth/passkey/register/options",
+            Some(bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = send_json(
+            &router,
+            Method::POST,
+            root_host,
+            "/api/auth/passkey/register/verify",
+            Some(bearer),
+            Some(json!({
+                "id": "fake-cred-id",
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": "e30",
+                    "attestationObject": "oA"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = send_json(
+            &router,
+            Method::GET,
+            root_host,
+            "/api/auth/passkeys",
+            Some(bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = send_json(
+            &router,
+            Method::DELETE,
+            root_host,
+            "/api/auth/passkeys/fake-cred-id",
+            Some(bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

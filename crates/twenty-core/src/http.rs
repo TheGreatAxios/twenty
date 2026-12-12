@@ -464,11 +464,16 @@ async fn handle_me(
     State(state): State<AppState>,
     uri: Uri,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     reject_artifact_host(&state, &headers, &uri)?;
     let header_pairs = collect_headers(&headers);
-    let info = run_compat(state.service().me(&header_pairs)).await?;
-    Ok((StatusCode::OK, Json(info)))
+    let mut resp = match run_compat(state.service().me(&header_pairs)).await {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(err) => ApiError::from(err).into_response(),
+    };
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn handle_publish(

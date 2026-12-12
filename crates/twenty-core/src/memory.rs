@@ -12,6 +12,8 @@ use crate::types::{
 };
 use crate::validate::{BlobKey, Email, Slug};
 
+const MAX_WEBAUTHN_CHALLENGES: usize = 10_000;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods)]
 pub fn system_clock() -> ClockFn {
@@ -260,6 +262,13 @@ impl StateStore for InMemoryState {
         }
         g.oauth_codes
             .retain(|_, code| !code.principal.eq_ignore_ascii_case(principal_email));
+        g.passkeys
+            .retain(|_, pk| !pk.email.eq_ignore_ascii_case(principal_email));
+        g.webauthn_challenges.retain(|_, ch| {
+            !ch.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(principal_email))
+        });
         Ok(count)
     }
 
@@ -301,6 +310,24 @@ impl StateStore for InMemoryState {
             .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
         g.webauthn_challenges
             .retain(|_, existing| existing.expires_at > now_unix);
+        if g.webauthn_challenges.len() >= MAX_WEBAUTHN_CHALLENGES
+            && !g.webauthn_challenges.contains_key(&challenge.challenge)
+        {
+            let evict = g
+                .webauthn_challenges
+                .len()
+                .saturating_sub(MAX_WEBAUTHN_CHALLENGES)
+                .saturating_add(1);
+            let mut oldest: Vec<(i64, String)> = g
+                .webauthn_challenges
+                .iter()
+                .map(|(k, v)| (v.expires_at, k.clone()))
+                .collect();
+            oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, key) in oldest.into_iter().take(evict) {
+                g.webauthn_challenges.remove(&key);
+            }
+        }
         g.webauthn_challenges
             .insert(challenge.challenge.clone(), challenge.clone());
         Ok(())
@@ -377,7 +404,7 @@ impl StateStore for InMemoryState {
         let Some(record) = g.passkeys.get_mut(credential_id) else {
             return Ok(false);
         };
-        if sign_count > 0 && sign_count <= record.sign_count {
+        if sign_count == 0 || sign_count <= record.sign_count {
             return Ok(false);
         }
         record.sign_count = sign_count;

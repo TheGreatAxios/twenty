@@ -206,6 +206,29 @@ impl Twenty {
             .ok_or_else(|| Error::Unauthorized(format!("authentication required to {action}")))
     }
 
+    async fn require_session_email(
+        &self,
+        headers: &[(String, String)],
+        action: &str,
+    ) -> Result<Email, Error> {
+        if extract_bearer(headers).is_some() {
+            return Err(Error::Unauthorized(format!(
+                "browser session required to {action}; API tokens are not accepted"
+            )));
+        }
+        let cookie = extract_session_cookie(headers)
+            .ok_or_else(|| Error::Unauthorized(format!("browser session required to {action}")))?;
+        let now = self.now_unix();
+        let email =
+            verify_session_cookie(&self.config.signing_secret, cookie, now)?.ok_or_else(|| {
+                Error::Unauthorized(format!("invalid or expired browser session to {action}"))
+            })?;
+        if !self.is_email_allowed(&email).await? {
+            return Err(Error::Forbidden("account is not authorized".to_string()));
+        }
+        Ok(email)
+    }
+
     async fn require_admin(
         &self,
         headers: &[(String, String)],
@@ -804,8 +827,8 @@ impl Twenty {
         &self,
         headers: &[(String, String)],
     ) -> Result<Vec<PasskeySummary>, Error> {
-        let principal = self.require_principal(headers, "list passkeys").await?;
-        let records = self.state.list_passkeys_for_email(&principal.id).await?;
+        let email = self.require_session_email(headers, "list passkeys").await?;
+        let records = self.state.list_passkeys_for_email(email.as_str()).await?;
         Ok(records
             .into_iter()
             .map(|r| PasskeySummary {
@@ -821,7 +844,9 @@ impl Twenty {
         headers: &[(String, String)],
         credential_id: &str,
     ) -> Result<bool, Error> {
-        let principal = self.require_principal(headers, "delete passkey").await?;
+        let email = self
+            .require_session_email(headers, "delete passkey")
+            .await?;
         let trimmed = credential_id.trim();
         if trimmed.is_empty() {
             return Err(Error::InvalidInput(
@@ -829,7 +854,7 @@ impl Twenty {
             ));
         }
         self.state
-            .delete_passkey_for_email(trimmed, &principal.id)
+            .delete_passkey_for_email(trimmed, email.as_str())
             .await
     }
 
@@ -837,13 +862,9 @@ impl Twenty {
         &self,
         headers: &[(String, String)],
     ) -> Result<JsonValue, Error> {
-        let principal = self.require_principal(headers, "register passkey").await?;
-        let email = Email::try_from(principal.id.as_str()).map_err(|_| {
-            Error::Forbidden("passkey registration requires an email-backed account".to_string())
-        })?;
-        if !self.is_email_allowed(&email).await? {
-            return Err(Error::Forbidden("account is not authorized".to_string()));
-        }
+        let email = self
+            .require_session_email(headers, "register passkey")
+            .await?;
 
         let now = self.now_unix();
         let expires_at = now
@@ -901,13 +922,9 @@ impl Twenty {
         headers: &[(String, String)],
         input: PasskeyRegisterVerifyInput<'_>,
     ) -> Result<PasskeySummary, Error> {
-        let principal = self.require_principal(headers, "register passkey").await?;
-        let email = Email::try_from(principal.id.as_str()).map_err(|_| {
-            Error::Forbidden("passkey registration requires an email-backed account".to_string())
-        })?;
-        if !self.is_email_allowed(&email).await? {
-            return Err(Error::Forbidden("account is not authorized".to_string()));
-        }
+        let email = self
+            .require_session_email(headers, "register passkey")
+            .await?;
         if input.kind.is_some_and(|k| k != "public-key") {
             return Err(Error::InvalidInput(
                 "credential type must be 'public-key'".to_string(),

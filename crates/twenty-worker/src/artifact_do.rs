@@ -15,6 +15,7 @@ const MAX_AUTH_TOKENS_LIST: i64 = 200;
 const MAX_COMPOSITE_KV_KEY_LEN: usize = 256;
 const MAX_KV_BODY_BYTES: usize = 1_048_576;
 const MAX_KV_LIST_LIMIT: i64 = 1000;
+const MAX_WEBAUTHN_CHALLENGES: i64 = 10_000;
 const PRUNE_TOKEN_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +205,11 @@ struct SqlOAuthCodeRow {
 #[derive(Debug, Deserialize)]
 struct SqlTableInfoRow {
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlCountRow {
+    count: i64,
 }
 
 impl SqlOAuthCodeRow {
@@ -430,6 +436,11 @@ impl ArtifactDO {
                 None,
             )?;
         }
+        self.ensure_webauthn_tables()
+    }
+
+    fn ensure_webauthn_tables(&self) -> Result<()> {
+        let sql = self.state.storage().sql();
         sql.exec(
             "CREATE TABLE IF NOT EXISTS passkeys (
                 credential_id TEXT PRIMARY KEY,
@@ -452,6 +463,10 @@ impl ArtifactDO {
                 purpose TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             )",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires_at ON webauthn_challenges(expires_at)",
             None,
         )?;
         Ok(())
@@ -867,6 +882,14 @@ impl ArtifactDO {
         )?;
         sql.exec(
             "DELETE FROM oauth_codes WHERE lower(principal) = lower(?)",
+            vec![SqlStorageValue::from(body.principal.clone())],
+        )?;
+        sql.exec(
+            "DELETE FROM passkeys WHERE lower(email) = lower(?)",
+            vec![SqlStorageValue::from(body.principal.clone())],
+        )?;
+        sql.exec(
+            "DELETE FROM webauthn_challenges WHERE email IS NOT NULL AND lower(email) = lower(?)",
             vec![SqlStorageValue::from(body.principal)],
         )?;
         let revoked = u64::try_from(cursor.rows_written()).unwrap_or(0);
@@ -941,6 +964,23 @@ impl ArtifactDO {
             "DELETE FROM webauthn_challenges WHERE expires_at <= ?",
             vec![SqlStorageValue::from(body.now_unix)],
         )?;
+        let count_rows: Vec<SqlCountRow> = sql
+            .exec("SELECT COUNT(*) AS count FROM webauthn_challenges", None)?
+            .to_array()?;
+        let current_count = count_rows.first().map_or(0, |row| row.count);
+        if current_count >= MAX_WEBAUTHN_CHALLENGES {
+            let evict = current_count
+                .saturating_sub(MAX_WEBAUTHN_CHALLENGES)
+                .saturating_add(1);
+            sql.exec(
+                "DELETE FROM webauthn_challenges WHERE challenge IN (
+                    SELECT challenge FROM webauthn_challenges
+                    ORDER BY expires_at ASC, challenge ASC
+                    LIMIT ?
+                )",
+                vec![SqlStorageValue::from(evict)],
+            )?;
+        }
         sql.exec(
             "INSERT INTO webauthn_challenges (challenge, email, purpose, expires_at)
              VALUES (?, ?, ?, ?)
@@ -1051,16 +1091,18 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
+        if body.sign_count == 0 {
+            return Response::from_json(&json!({ "updated": false }));
+        }
         self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         let count_i64 = i64::from(body.sign_count);
         let cursor = sql.exec(
             "UPDATE passkeys SET sign_count = ?
-             WHERE credential_id = ? AND (? = 0 OR sign_count < ?)",
+             WHERE credential_id = ? AND sign_count < ?",
             vec![
                 SqlStorageValue::from(count_i64),
                 SqlStorageValue::from(body.credential_id),
-                SqlStorageValue::from(count_i64),
                 SqlStorageValue::from(count_i64),
             ],
         )?;
