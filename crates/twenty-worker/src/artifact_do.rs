@@ -3,44 +3,60 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use twenty_core::{OAuthCodeRecord, TokenRecord};
+use twenty_core::{Artifact, Email, MemberRecord, OAuthCodeRecord, TokenRecord};
 use worker::{
-    durable_object, Date, DurableObject, Env, ListOptions, Method, Request, Response, Result,
-    SqlStorageValue, State,
+    durable_object, Date, DurableObject, Env, Method, Request, Response, Result, SqlStorageValue,
+    State,
 };
 
-const INTERNAL_TOKEN_PREFIX: &str = "_tok:";
-const KV_COUNT_KEY: &str = "_sys:kv:count";
-const KV_PREFIX: &str = "kv:";
 const MAX_AUTH_TOKENS_LIST: i64 = 200;
 const MAX_COMPOSITE_KV_KEY_LEN: usize = 256;
-const MAX_DELETE_BATCH: usize = 128;
 const MAX_KV_BODY_BYTES: usize = 1_048_576;
-const MAX_KV_LIST_LIMIT: usize = 1000;
+const MAX_KV_LIST_LIMIT: i64 = 1000;
 const PRUNE_TOKEN_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct KvKeyedWriteRequest {
+struct KvPutRequest {
     key: String,
     value: JsonValue,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KvCappedWriteRequest {
-    key: String,
-    value: JsonValue,
-    #[serde(default)]
-    if_absent: bool,
-    #[serde(default)]
-    max_rows: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
 struct KvListItem {
     key: String,
     value: JsonValue,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlKvRow {
+    key: String,
+    value_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlArtifactRow {
+    json: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlMemberRow {
+    email: String,
+    role: String,
+    scopes_json: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlFlagRow {
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetFlagRequest {
+    key: String,
+    value: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,11 +154,7 @@ impl SqlOAuthCodeRow {
     }
 }
 
-fn is_counted_kv_key(key: &str) -> bool {
-    !key.starts_with(INTERNAL_TOKEN_PREFIX)
-}
-
-fn validate_composite_kv_key(key: &str) -> std::result::Result<(), &'static str> {
+fn validate_kv_key(key: &str) -> std::result::Result<(), &'static str> {
     if key.is_empty() || key.len() > MAX_COMPOSITE_KV_KEY_LEN {
         return Err("key must be between 1 and 256 characters");
     }
@@ -179,7 +191,25 @@ fn query_param(req: &Request, name: &str) -> Result<Option<String>> {
         .map(|(_, v)| v.into_owned()))
 }
 
-/// Per-slug Durable Object providing transactional KV storage.
+async fn read_json_body<T: DeserializeOwned>(
+    req: &mut Request,
+) -> Result<std::result::Result<T, Response>> {
+    let raw = req.bytes().await?;
+    if raw.len() > MAX_KV_BODY_BYTES {
+        return Ok(Err(Response::error("payload exceeds 1 MiB limit", 413)?));
+    }
+    match serde_json::from_slice(&raw) {
+        Ok(parsed) => Ok(Ok(parsed)),
+        Err(err) => Ok(Err(Response::error(
+            format!("invalid JSON body: {err}"),
+            400,
+        )?)),
+    }
+}
+
+/// Durable Object backed by SQLite storing:
+/// - `_auth` instance: artifacts, members, `api_tokens`, `oauth_codes`, `sys_flags`
+/// - per-slug instances: `kv_items`
 #[durable_object]
 pub struct ArtifactDO {
     state: State,
@@ -202,12 +232,25 @@ impl DurableObject for ArtifactDO {
         let method = req.method();
 
         match (method, path.as_str()) {
-            (Method::Get, "/kv/get") => self.handle_kv_get_query(&req).await,
-            (Method::Post, "/kv/put") => self.handle_kv_put_body(&mut req).await,
-            (Method::Post, "/kv/put-capped") => self.handle_kv_put_capped(&mut req).await,
-            (Method::Get, "/kv/list") => self.handle_kv_list_prefix(&req).await,
-            (Method::Delete, "/kv/delete") => self.handle_kv_delete_query(&req).await,
-            (Method::Delete, "/kv/delete-all") => self.handle_kv_delete_all().await,
+            (Method::Get, "/kv/get") => self.handle_kv_get(&req),
+            (Method::Post, "/kv/put") => self.handle_kv_put(&mut req).await,
+            (Method::Get, "/kv/list") => self.handle_kv_list(&req),
+            (Method::Delete, "/kv/delete") => self.handle_kv_delete(&req),
+            (Method::Delete, "/kv/delete-all") => self.handle_kv_delete_all(),
+
+            (Method::Post, "/sys/artifacts/put") => self.handle_artifact_put(&mut req).await,
+            (Method::Get, "/sys/artifacts/get") => self.handle_artifact_get(&req),
+            (Method::Get, "/sys/artifacts/list") => self.handle_artifact_list(&req),
+            (Method::Delete, "/sys/artifacts/delete") => self.handle_artifact_delete(&req),
+
+            (Method::Post, "/sys/members/put") => self.handle_member_put(&mut req).await,
+            (Method::Get, "/sys/members/get") => self.handle_member_get(&req),
+            (Method::Get, "/sys/members/list") => self.handle_member_list(),
+            (Method::Delete, "/sys/members/delete") => self.handle_member_delete(&req),
+
+            (Method::Get, "/sys/flags/get") => self.handle_flag_get(&req),
+            (Method::Post, "/sys/flags/set") => self.handle_flag_set(&mut req).await,
+
             (Method::Post, "/auth/tokens/create") => self.handle_auth_create_token(&mut req).await,
             (Method::Post, "/auth/tokens/lookup") => self.handle_auth_lookup_token(&mut req).await,
             (Method::Get, "/auth/tokens/list") => self.handle_auth_list_tokens(),
@@ -224,215 +267,46 @@ impl DurableObject for ArtifactDO {
     }
 }
 
-async fn read_json_body<T: DeserializeOwned>(
-    req: &mut Request,
-) -> Result<std::result::Result<T, Response>> {
-    let raw = req.bytes().await?;
-    if raw.len() > MAX_KV_BODY_BYTES {
-        return Ok(Err(Response::error("KV payload exceeds 1 MiB limit", 413)?));
-    }
-    match serde_json::from_slice(&raw) {
-        Ok(parsed) => Ok(Ok(parsed)),
-        Err(err) => Ok(Err(Response::error(
-            format!("invalid JSON body: {err}"),
-            400,
-        )?)),
-    }
-}
-
-async fn storage_get_json(storage: &worker::Storage, full_key: &str) -> Result<Option<JsonValue>> {
-    let Some(raw) = storage.get::<String>(full_key).await? else {
-        return Ok(None);
-    };
-    let parsed: JsonValue = serde_json::from_str(&raw)
-        .map_err(|err| worker::Error::RustError(format!("corrupt KV JSON value: {err}")))?;
-    Ok(Some(parsed))
-}
-
-async fn storage_put_json(
-    storage: &worker::Storage,
-    full_key: &str,
-    value: &JsonValue,
-) -> Result<()> {
-    let encoded = serde_json::to_string(value)
-        .map_err(|err| worker::Error::RustError(format!("failed to encode KV JSON: {err}")))?;
-    storage.put(full_key, encoded).await
-}
-
-async fn get_or_init_kv_count(storage: &worker::Storage) -> Result<u64> {
-    if let Some(count) = storage.get::<u64>(KV_COUNT_KEY).await? {
-        return Ok(count);
-    }
-    let entries = storage
-        .list_with_options(ListOptions::new().prefix(KV_PREFIX))
-        .await?;
-    let mut count = 0_u64;
-    for js_key in entries.keys().into_iter().flatten() {
-        if let Some(raw) = js_key.as_string() {
-            if let Some(stripped) = raw.strip_prefix(KV_PREFIX) {
-                if is_counted_kv_key(stripped) {
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-    }
-    storage.put(KV_COUNT_KEY, count).await?;
-    Ok(count)
-}
-
-async fn increment_kv_count_if_present(storage: &worker::Storage) -> Result<()> {
-    if let Some(count) = storage.get::<u64>(KV_COUNT_KEY).await? {
-        storage.put(KV_COUNT_KEY, count.saturating_add(1)).await?;
-    }
-    Ok(())
-}
-
-async fn decrement_kv_count_if_present(storage: &worker::Storage) -> Result<()> {
-    if let Some(count) = storage.get::<u64>(KV_COUNT_KEY).await? {
-        storage.put(KV_COUNT_KEY, count.saturating_sub(1)).await?;
-    }
-    Ok(())
-}
-
 impl ArtifactDO {
-    async fn handle_kv_get_query(&self, req: &Request) -> Result<Response> {
-        let Some(key) = query_param(req, "key")? else {
-            return Response::error("missing 'key' query parameter", 400);
-        };
-        if let Err(msg) = validate_composite_kv_key(&key) {
-            return Response::error(msg, 400);
-        }
-        let storage = self.state.storage();
-        let full_key = format!("{KV_PREFIX}{key}");
-        let value = storage_get_json(&storage, &full_key).await?;
-        Response::from_json(&json!({
-            "found": value.is_some(),
-            "value": value,
-        }))
-    }
-
-    async fn handle_kv_put_body(&self, req: &mut Request) -> Result<Response> {
-        let body: KvKeyedWriteRequest = match read_json_body(req).await? {
-            Ok(parsed) => parsed,
-            Err(resp) => return Ok(resp),
-        };
-        if let Err(msg) = validate_composite_kv_key(&body.key) {
-            return Response::error(msg, 400);
-        }
-        let storage = self.state.storage();
-        let full_key = format!("{KV_PREFIX}{}", body.key);
-        let exists = storage.get::<String>(&full_key).await?.is_some();
-        storage_put_json(&storage, &full_key, &body.value).await?;
-        if !exists && is_counted_kv_key(&body.key) {
-            increment_kv_count_if_present(&storage).await?;
-        }
-        Response::from_json(&json!({ "ok": true }))
-    }
-
-    async fn handle_kv_put_capped(&self, req: &mut Request) -> Result<Response> {
-        let body: KvCappedWriteRequest = match read_json_body(req).await? {
-            Ok(parsed) => parsed,
-            Err(resp) => return Ok(resp),
-        };
-        if let Err(msg) = validate_composite_kv_key(&body.key) {
-            return Response::error(msg, 400);
-        }
-        let storage = self.state.storage();
-        let full_key = format!("{KV_PREFIX}{}", body.key);
-        let exists = storage.get::<String>(&full_key).await?.is_some();
-        if exists && body.if_absent {
-            return Response::from_json(&json!({ "outcome": "already_exists" }));
-        }
-        if exists {
-            storage_put_json(&storage, &full_key, &body.value).await?;
-        } else if is_counted_kv_key(&body.key) {
-            let count = get_or_init_kv_count(&storage).await?;
-            if let Some(limit) = body.max_rows {
-                if usize::try_from(count).unwrap_or(usize::MAX) >= limit {
-                    return Response::from_json(&json!({ "outcome": "limit_exceeded" }));
-                }
-            }
-            storage_put_json(&storage, &full_key, &body.value).await?;
-            storage.put(KV_COUNT_KEY, count.saturating_add(1)).await?;
-        } else {
-            storage_put_json(&storage, &full_key, &body.value).await?;
-        }
-        Response::from_json(&json!({ "outcome": "written" }))
-    }
-
-    async fn handle_kv_list_prefix(&self, req: &Request) -> Result<Response> {
-        let prefix = query_param(req, "prefix")?.unwrap_or_default();
-        if let Err(msg) = validate_kv_prefix(&prefix) {
-            return Response::error(msg, 400);
-        }
-        let storage = self.state.storage();
-        let full_prefix = format!("{KV_PREFIX}{prefix}");
-        let entries = storage
-            .list_with_options(
-                ListOptions::new()
-                    .prefix(&full_prefix)
-                    .limit(MAX_KV_LIST_LIMIT),
-            )
-            .await?;
-        let mut items = Vec::new();
-        for entry in entries.entries().into_iter().flatten() {
-            let pair = worker::js_sys::Array::from(&entry);
-            let Some(raw_key) = pair.get(0).as_string() else {
-                continue;
-            };
-            let Some(stripped) = raw_key.strip_prefix(KV_PREFIX) else {
-                continue;
-            };
-            let Some(raw_val) = pair.get(1).as_string() else {
-                continue;
-            };
-            let value: JsonValue = serde_json::from_str(&raw_val)
-                .map_err(|err| worker::Error::RustError(format!("corrupt KV JSON value: {err}")))?;
-            items.push(KvListItem {
-                key: stripped.to_string(),
-                value,
-            });
-        }
-        items.sort_by(|a, b| a.key.cmp(&b.key));
-        Response::from_json(&json!({ "items": items }))
-    }
-
-    async fn handle_kv_delete_query(&self, req: &Request) -> Result<Response> {
-        let Some(key) = query_param(req, "key")? else {
-            return Response::error("missing 'key' query parameter", 400);
-        };
-        if let Err(msg) = validate_composite_kv_key(&key) {
-            return Response::error(msg, 400);
-        }
-        let storage = self.state.storage();
-        let full_key = format!("{KV_PREFIX}{key}");
-        let deleted = storage.delete(&full_key).await?;
-        if deleted && is_counted_kv_key(&key) {
-            decrement_kv_count_if_present(&storage).await?;
-        }
-        Response::from_json(&json!({ "deleted": deleted }))
-    }
-
-    async fn handle_kv_delete_all(&self) -> Result<Response> {
-        let storage = self.state.storage();
-        let entries = storage
-            .list_with_options(ListOptions::new().prefix(KV_PREFIX))
-            .await?;
-        let mut keys = Vec::new();
-        for js_key in entries.keys().into_iter().flatten() {
-            if let Some(raw) = js_key.as_string() {
-                keys.push(raw);
-            }
-        }
-        for chunk in keys.chunks(MAX_DELETE_BATCH) {
-            storage.delete_multiple(chunk.to_vec()).await?;
-        }
-        storage.put(KV_COUNT_KEY, 0_u64).await?;
-        Response::from_json(&json!({ "ok": true }))
-    }
-
-    fn ensure_auth_tables(&self) -> Result<()> {
+    fn ensure_kv_table(&self) -> Result<()> {
         let sql = self.state.storage().sql();
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS kv_items (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            )",
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn ensure_sys_tables(&self) -> Result<()> {
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS artifacts (
+                slug TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+            None,
+        )?;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS members (
+                email TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                scopes_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+            None,
+        )?;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS sys_flags (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )",
+            None,
+        )?;
         sql.exec(
             "CREATE TABLE IF NOT EXISTS api_tokens (
                 id TEXT PRIMARY KEY,
@@ -475,6 +349,303 @@ impl ArtifactDO {
         Ok(())
     }
 
+    fn handle_kv_get(&self, req: &Request) -> Result<Response> {
+        let Some(key) = query_param(req, "key")? else {
+            return Response::error("missing 'key' query parameter", 400);
+        };
+        if let Err(msg) = validate_kv_key(&key) {
+            return Response::error(msg, 400);
+        }
+        self.ensure_kv_table()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlKvRow> = sql
+            .exec(
+                "SELECT key, value_json FROM kv_items WHERE key = ? LIMIT 1",
+                vec![SqlStorageValue::from(key)],
+            )?
+            .to_array()?;
+        let value = match rows.into_iter().next() {
+            Some(row) => {
+                let parsed: JsonValue = serde_json::from_str(&row.value_json).map_err(|err| {
+                    worker::Error::RustError(format!("corrupt KV JSON value: {err}"))
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        Response::from_json(&json!({ "found": value.is_some(), "value": value }))
+    }
+
+    async fn handle_kv_put(&self, req: &mut Request) -> Result<Response> {
+        let body: KvPutRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        if let Err(msg) = validate_kv_key(&body.key) {
+            return Response::error(msg, 400);
+        }
+        self.ensure_kv_table()?;
+        let encoded = serde_json::to_string(&body.value)
+            .map_err(|err| worker::Error::RustError(format!("failed to encode KV JSON: {err}")))?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "INSERT INTO kv_items (key, value_json) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            vec![
+                SqlStorageValue::from(body.key),
+                SqlStorageValue::from(encoded),
+            ],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    fn handle_kv_list(&self, req: &Request) -> Result<Response> {
+        let prefix = query_param(req, "prefix")?.unwrap_or_default();
+        if let Err(msg) = validate_kv_prefix(&prefix) {
+            return Response::error(msg, 400);
+        }
+        self.ensure_kv_table()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlKvRow> = if prefix.is_empty() {
+            sql.exec(
+                "SELECT key, value_json FROM kv_items ORDER BY key ASC LIMIT ?",
+                vec![SqlStorageValue::from(MAX_KV_LIST_LIMIT)],
+            )?
+            .to_array()?
+        } else {
+            let prefix_len = i64::try_from(prefix.chars().count()).unwrap_or(0);
+            sql.exec(
+                "SELECT key, value_json FROM kv_items WHERE substr(key, 1, ?) = ? ORDER BY key ASC LIMIT ?",
+                vec![
+                    SqlStorageValue::from(prefix_len),
+                    SqlStorageValue::from(prefix),
+                    SqlStorageValue::from(MAX_KV_LIST_LIMIT),
+                ],
+            )?
+            .to_array()?
+        };
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let value: JsonValue = serde_json::from_str(&row.value_json)
+                .map_err(|err| worker::Error::RustError(format!("corrupt KV JSON value: {err}")))?;
+            items.push(KvListItem {
+                key: row.key,
+                value,
+            });
+        }
+        Response::from_json(&json!({ "items": items }))
+    }
+
+    fn handle_kv_delete(&self, req: &Request) -> Result<Response> {
+        let Some(key) = query_param(req, "key")? else {
+            return Response::error("missing 'key' query parameter", 400);
+        };
+        if let Err(msg) = validate_kv_key(&key) {
+            return Response::error(msg, 400);
+        }
+        self.ensure_kv_table()?;
+        let sql = self.state.storage().sql();
+        let cursor = sql.exec(
+            "DELETE FROM kv_items WHERE key = ?",
+            vec![SqlStorageValue::from(key)],
+        )?;
+        Response::from_json(&json!({ "deleted": cursor.rows_written() > 0 }))
+    }
+
+    fn handle_kv_delete_all(&self) -> Result<Response> {
+        self.ensure_kv_table()?;
+        let sql = self.state.storage().sql();
+        sql.exec("DELETE FROM kv_items", None)?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    async fn handle_artifact_put(&self, req: &mut Request) -> Result<Response> {
+        let artifact: Artifact = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let encoded = serde_json::to_string(&artifact)
+            .map_err(|err| worker::Error::RustError(format!("failed to encode artifact: {err}")))?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "INSERT INTO artifacts (slug, owner, json, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(slug) DO UPDATE SET owner = excluded.owner, json = excluded.json, created_at = excluded.created_at",
+            vec![
+                SqlStorageValue::from(artifact.slug.as_str().to_string()),
+                SqlStorageValue::from(artifact.owner),
+                SqlStorageValue::from(encoded),
+                SqlStorageValue::from(artifact.created_at),
+            ],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    fn handle_artifact_get(&self, req: &Request) -> Result<Response> {
+        let Some(slug) = query_param(req, "slug")? else {
+            return Response::error("missing 'slug' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlArtifactRow> = sql
+            .exec(
+                "SELECT json FROM artifacts WHERE slug = ? LIMIT 1",
+                vec![SqlStorageValue::from(slug)],
+            )?
+            .to_array()?;
+        let artifact = match rows.into_iter().next() {
+            Some(row) => {
+                let parsed: Artifact = serde_json::from_str(&row.json).map_err(|err| {
+                    worker::Error::RustError(format!("corrupt artifact JSON: {err}"))
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        Response::from_json(&json!({ "artifact": artifact }))
+    }
+
+    fn handle_artifact_list(&self, req: &Request) -> Result<Response> {
+        let owner = query_param(req, "owner")?;
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlArtifactRow> = if let Some(owner) = owner {
+            sql.exec(
+                "SELECT json FROM artifacts WHERE owner = ? ORDER BY slug ASC",
+                vec![SqlStorageValue::from(owner)],
+            )?
+            .to_array()?
+        } else {
+            sql.exec("SELECT json FROM artifacts ORDER BY slug ASC", None)?
+                .to_array()?
+        };
+        let mut artifacts = Vec::with_capacity(rows.len());
+        for row in rows {
+            let parsed: Artifact = serde_json::from_str(&row.json)
+                .map_err(|err| worker::Error::RustError(format!("corrupt artifact JSON: {err}")))?;
+            artifacts.push(parsed);
+        }
+        Response::from_json(&json!({ "artifacts": artifacts }))
+    }
+
+    fn handle_artifact_delete(&self, req: &Request) -> Result<Response> {
+        let Some(slug) = query_param(req, "slug")? else {
+            return Response::error("missing 'slug' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "DELETE FROM artifacts WHERE slug = ?",
+            vec![SqlStorageValue::from(slug)],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    async fn handle_member_put(&self, req: &mut Request) -> Result<Response> {
+        let member: MemberRecord = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let scopes_json = serde_json::to_string(&member.scopes).map_err(|err| {
+            worker::Error::RustError(format!("failed to encode member scopes: {err}"))
+        })?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "INSERT INTO members (email, role, scopes_json, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(email) DO UPDATE SET role = excluded.role, scopes_json = excluded.scopes_json, created_at = excluded.created_at",
+            vec![
+                SqlStorageValue::from(member.email.as_str().to_string()),
+                SqlStorageValue::from(member.role),
+                SqlStorageValue::from(scopes_json),
+                SqlStorageValue::from(member.created_at),
+            ],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    fn handle_member_get(&self, req: &Request) -> Result<Response> {
+        let Some(email) = query_param(req, "email")? else {
+            return Response::error("missing 'email' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlMemberRow> = sql
+            .exec(
+                "SELECT email, role, scopes_json, created_at FROM members WHERE email = ? LIMIT 1",
+                vec![SqlStorageValue::from(email)],
+            )?
+            .to_array()?;
+        let member = match rows.into_iter().next() {
+            Some(row) => Some(decode_member_row(row)?),
+            None => None,
+        };
+        Response::from_json(&json!({ "member": member }))
+    }
+
+    fn handle_member_list(&self) -> Result<Response> {
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlMemberRow> = sql
+            .exec(
+                "SELECT email, role, scopes_json, created_at FROM members ORDER BY email ASC",
+                None,
+            )?
+            .to_array()?;
+        let mut members = Vec::with_capacity(rows.len());
+        for row in rows {
+            members.push(decode_member_row(row)?);
+        }
+        Response::from_json(&json!({ "members": members }))
+    }
+
+    fn handle_member_delete(&self, req: &Request) -> Result<Response> {
+        let Some(email) = query_param(req, "email")? else {
+            return Response::error("missing 'email' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let cursor = sql.exec(
+            "DELETE FROM members WHERE email = ?",
+            vec![SqlStorageValue::from(email)],
+        )?;
+        Response::from_json(&json!({ "deleted": cursor.rows_written() > 0 }))
+    }
+
+    fn handle_flag_get(&self, req: &Request) -> Result<Response> {
+        let Some(key) = query_param(req, "key")? else {
+            return Response::error("missing 'key' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlFlagRow> = sql
+            .exec(
+                "SELECT value FROM sys_flags WHERE key = ? LIMIT 1",
+                vec![SqlStorageValue::from(key)],
+            )?
+            .to_array()?;
+        let value = rows.into_iter().next().map(|r| r.value);
+        Response::from_json(&json!({ "value": value }))
+    }
+
+    async fn handle_flag_set(&self, req: &mut Request) -> Result<Response> {
+        let body: SetFlagRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "INSERT INTO sys_flags (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            vec![
+                SqlStorageValue::from(body.key),
+                SqlStorageValue::from(body.value),
+            ],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
     fn prune_stale_tokens(&self, now_unix: i64) -> Result<()> {
         let cutoff = now_unix.saturating_sub(PRUNE_TOKEN_AGE_SECS);
         let sql = self.state.storage().sql();
@@ -492,7 +663,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         self.prune_stale_tokens(body.record.created_at)?;
         let scopes_json = serde_json::to_string(&body.record.scopes).map_err(|err| {
             worker::Error::RustError(format!("failed to encode token scopes: {err}"))
@@ -520,7 +691,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         let rows: Vec<SqlTokenRow> = sql
             .exec(
@@ -537,7 +708,7 @@ impl ArtifactDO {
     }
 
     fn handle_auth_list_tokens(&self) -> Result<Response> {
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let now_unix = i64::try_from(Date::now().as_millis() / 1_000).unwrap_or(0);
         self.prune_stale_tokens(now_unix)?;
         let sql = self.state.storage().sql();
@@ -560,7 +731,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         let cursor = sql.exec(
             "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
@@ -577,7 +748,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         let cursor = sql.exec(
             "UPDATE api_tokens SET revoked_at = ? WHERE lower(principal) = lower(?) AND revoked_at IS NULL",
@@ -599,7 +770,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let scopes_json = serde_json::to_string(&code.scopes).map_err(|err| {
             worker::Error::RustError(format!("failed to encode oauth scopes: {err}"))
         })?;
@@ -630,7 +801,7 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
-        self.ensure_auth_tables()?;
+        self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         // Synchronous SELECT + DELETE with no await between them guarantees atomic single-use burn.
         let rows: Vec<SqlOAuthCodeRow> = sql
@@ -650,4 +821,17 @@ impl ArtifactDO {
         };
         Response::from_json(&json!({ "record": record }))
     }
+}
+
+fn decode_member_row(row: SqlMemberRow) -> Result<MemberRecord> {
+    let email = Email::try_from(row.email)
+        .map_err(|err| worker::Error::RustError(format!("corrupt member email: {err}")))?;
+    let scopes: Vec<String> = serde_json::from_str(&row.scopes_json)
+        .map_err(|err| worker::Error::RustError(format!("corrupt member scopes JSON: {err}")))?;
+    Ok(MemberRecord {
+        email,
+        role: row.role,
+        scopes,
+        created_at: row.created_at,
+    })
 }

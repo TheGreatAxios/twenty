@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use serde_json::Value as JsonValue;
 use squelch::Squelch;
 use twenty_core::{
-    validate_grant_policy, AssetPath, Clock, Error, PublishAsset, PublishRequest, PublishResponse,
-    Slug, SystemClock, Visibility, DEFAULT_MAX_UPLOAD_BYTES, MAX_SLUG_LEN, MIN_SLUG_LEN,
+    system_clock, AssetPath, Error, PublishAsset, PublishRequest, PublishResponse, Slug,
+    Visibility, DEFAULT_MAX_UPLOAD_BYTES, MAX_SLUG_LEN, MIN_SLUG_LEN,
 };
 
 use crate::cli::PushArgs;
@@ -326,7 +326,7 @@ impl TryFrom<&PushArgs> for Visibility {
                         "--signed duration in seconds must be positive".to_string(),
                     ));
                 }
-                let now = SystemClock.now_unix();
+                let now = (system_clock())();
                 let expires_at = now.checked_add(seconds).ok_or_else(|| {
                     Error::InvalidInput("signed expiration timestamp overflow".to_string())
                 })?;
@@ -357,7 +357,11 @@ fn parse_grants(raw_grants: &[String]) -> Result<BTreeMap<String, JsonValue>, Er
         let policy: JsonValue = serde_json::from_str(json_raw.trim()).map_err(|err| {
             Error::InvalidInput(format!("invalid JSON for grant '{plugin_id}': {err}"))
         })?;
-        validate_grant_policy(&policy)?;
+        if !policy.is_object() {
+            return Err(Error::InvalidInput(format!(
+                "grant '{plugin_id}' policy must be a JSON object"
+            )));
+        }
         grants.insert(plugin_id.to_string(), policy);
     }
     Ok(grants)

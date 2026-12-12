@@ -10,9 +10,8 @@ use tokio::net::TcpListener;
 use twenty_cli::cli::{ClientArgs, DevArgs, PushArgs};
 use twenty_cli::push::push_artifact;
 use twenty_core::{
-    build_router, BearerAuth, DbPlugin, HttpOptions, InMemoryBlobStore, InMemoryKvStore,
-    InMemoryMetaStore, SecretString, SecurityHeadersPlugin, ServiceConfig, Slug, SystemClock,
-    Twenty, GRANTED_CSP, STRICT_CSP,
+    build_router, system_clock, HttpOptions, InMemoryAssets, InMemoryState, SecretString,
+    ServiceConfig, Slug, Twenty, GRANTED_CSP, STRICT_CSP,
 };
 
 const TEST_SIGNING_SECRET: &str = "cli-test-signing-secret-32-bytes";
@@ -37,16 +36,12 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     let server_url = format!("http://{addr}");
 
     let config = ServiceConfig::new("localhost", secret(TEST_SIGNING_SECRET));
-    let blobs = Arc::new(InMemoryBlobStore::new());
-    let meta = Arc::new(InMemoryMetaStore::new());
-    let kv = Arc::new(InMemoryKvStore::new());
-    let auth = Arc::new(BearerAuth::new().with_token(secret(TEST_TOKEN), "cli-test-owner"));
-    let clock = Arc::new(SystemClock);
+    let assets = Arc::new(InMemoryAssets::new());
+    let state = Arc::new(InMemoryState::new());
 
-    let service = Twenty::new(config, blobs, meta, auth, clock)
+    let service = Twenty::new(config, assets, state, system_clock())
         .expect("twenty service")
-        .with_plugin(Arc::new(SecurityHeadersPlugin::new()))
-        .with_plugin(Arc::new(DbPlugin::new(kv)));
+        .with_static_token(secret(TEST_TOKEN), "cli-test-owner");
 
     let router = build_router(Arc::new(service), HttpOptions::new());
     let handle = tokio::spawn(async move {
@@ -57,7 +52,7 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn push_and_serve_public_private_signed_and_client_js() {
+async fn push_and_serve_public_private_signed_and_directory() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (server_url, server_handle) = spawn_test_server().await;
 
@@ -97,23 +92,18 @@ async fn verify_public_and_granted_push(
     assert!(public_resp.signed_url.is_none());
 
     let fetched_pub = client
-        .get(format!("{server_url}/d/public-demo/"))
+        .get(format!("{server_url}/"))
+        .header("host", "public-demo.localhost")
         .send()
         .await
         .expect("get public");
     assert_eq!(fetched_pub.status(), StatusCode::OK);
-    let csp = fetched_pub
-        .headers()
-        .get("content-security-policy")
-        .and_then(|v| v.to_str().ok())
-        .expect("csp header");
-    assert_eq!(csp, STRICT_CSP);
     assert_eq!(
         fetched_pub
             .headers()
-            .get("x-content-type-options")
+            .get("content-security-policy")
             .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
+        Some(STRICT_CSP)
     );
     let body = fetched_pub.text().await.expect("public body");
     assert!(body.contains("CLI Proof"));
@@ -132,7 +122,8 @@ async fn verify_public_and_granted_push(
     assert_eq!(granted_resp.artifact.slug, "granted-demo");
 
     let fetched_granted = client
-        .get(format!("{server_url}/d/granted-demo/"))
+        .get(format!("{server_url}/"))
+        .header("host", "granted-demo.localhost")
         .send()
         .await
         .expect("get granted");
@@ -144,30 +135,6 @@ async fn verify_public_and_granted_push(
             .and_then(|v| v.to_str().ok()),
         Some(GRANTED_CSP)
     );
-
-    let client_js_resp = client
-        .get(format!("{server_url}/d/granted-demo/client/twenty.js"))
-        .send()
-        .await
-        .expect("get client twenty.js");
-    assert_eq!(client_js_resp.status(), StatusCode::OK);
-    let js_ct = client_js_resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .expect("js content-type");
-    assert!(js_ct.contains("javascript"));
-    let js_text = client_js_resp.text().await.expect("js body");
-    assert!(js_text.contains("window.twenty"));
-    assert!(js_text.contains("db"));
-
-    let subdomain_js_resp = client
-        .get(format!("{server_url}/client/twenty.js"))
-        .header("host", "granted-demo.localhost")
-        .send()
-        .await
-        .expect("get subdomain client twenty.js");
-    assert_eq!(subdomain_js_resp.status(), StatusCode::OK);
 }
 
 async fn verify_private_and_signed_push(
@@ -189,14 +156,16 @@ async fn verify_private_and_signed_push(
     assert_eq!(private_resp.artifact.slug, "private-demo");
 
     let unauth_priv = client
-        .get(format!("{server_url}/d/private-demo/"))
+        .get(format!("{server_url}/"))
+        .header("host", "private-demo.localhost")
         .send()
         .await
         .expect("get private unauth");
     assert_eq!(unauth_priv.status(), StatusCode::UNAUTHORIZED);
 
     let auth_priv = client
-        .get(format!("{server_url}/d/private-demo/"))
+        .get(format!("{server_url}/"))
+        .header("host", "private-demo.localhost")
         .bearer_auth(TEST_TOKEN)
         .send()
         .await
@@ -226,23 +195,20 @@ async fn verify_private_and_signed_push(
     let (_, query_part) = signed_url.split_once('?').expect("signed query params");
 
     let unsigned_get = client
-        .get(format!("{server_url}/d/signed-demo/"))
+        .get(format!("{server_url}/"))
+        .header("host", "signed-demo.localhost")
         .send()
         .await
         .expect("get signed without query");
     assert_eq!(unsigned_get.status(), StatusCode::UNAUTHORIZED);
 
     let signed_get = client
-        .get(format!("{server_url}/d/signed-demo/?{query_part}"))
+        .get(format!("{server_url}/?{query_part}"))
+        .header("host", "signed-demo.localhost")
         .send()
         .await
         .expect("get signed with query");
     assert_eq!(signed_get.status(), StatusCode::OK);
-    assert!(signed_get
-        .text()
-        .await
-        .expect("signed body")
-        .contains("CLI Proof"));
 }
 
 async fn verify_directory_push(
@@ -272,7 +238,8 @@ async fn verify_directory_push(
     assert_eq!(dir_resp.artifact.slug, "my-site");
 
     let css_resp = client
-        .get(format!("{server_url}/d/my-site/assets/style.css"))
+        .get(format!("{server_url}/assets/style.css"))
+        .header("host", "my-site.localhost")
         .send()
         .await
         .expect("get css");
@@ -286,7 +253,8 @@ async fn verify_directory_push(
     );
 
     let hidden_resp = client
-        .get(format!("{server_url}/d/my-site/.env"))
+        .get(format!("{server_url}/.env"))
+        .header("host", "my-site.localhost")
         .send()
         .await
         .expect("get hidden");

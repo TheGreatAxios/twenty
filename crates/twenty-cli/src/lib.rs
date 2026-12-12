@@ -6,7 +6,6 @@ pub mod cli;
 mod commands;
 mod credentials;
 pub mod dev;
-mod domain;
 mod http_client;
 mod oauth;
 pub mod push;
@@ -21,9 +20,7 @@ use crate::cli::{Cli, Command, DbCommand, TokenCommand};
 pub(crate) fn to_squelch_error(err: Error) -> SquelchError {
     match err {
         Error::InvalidInput(msg) | Error::InvalidConfig(msg) => SquelchError::invalid_input(msg),
-        Error::Unauthorized(msg) => SquelchError::new("UNAUTHORIZED", msg)
-            .with_exit_code(3)
-            .with_cta("twenty login <url>", "Authenticate via browser OAuth PKCE"),
+        Error::Unauthorized(msg) => SquelchError::new("UNAUTHORIZED", msg).with_exit_code(3),
         Error::Forbidden(msg) => SquelchError::new("FORBIDDEN", msg).with_exit_code(4),
         Error::NotFound(msg) => SquelchError::new("NOT_FOUND", msg).with_exit_code(5),
         Error::PayloadTooLarge { size, max } => SquelchError::new(
@@ -31,36 +28,19 @@ pub(crate) fn to_squelch_error(err: Error) -> SquelchError {
             format!("payload size {size} bytes exceeds maximum {max} bytes"),
         )
         .with_exit_code(2),
-        other => SquelchError::new("API_ERROR", other.to_string()).with_exit_code(1),
-    }
-}
-
-fn command_name(command: &Command) -> &'static str {
-    match command {
-        Command::Dev(_) => "twenty dev",
-        Command::Push(_) => "twenty push",
-        Command::Domain(args) => domain::domain_command_name(args),
-        Command::Login(_) => "twenty login",
-        Command::Logout(_) => "twenty logout",
-        Command::Whoami(_) => "twenty whoami",
-        Command::Token(args) => commands::token_command_name(args),
-        Command::List(_) => "twenty list",
-        Command::Delete(_) => "twenty delete",
-        Command::Sign(_) => "twenty sign",
-        Command::Db(args) => commands::db_command_name(args),
+        Error::Storage(msg) => SquelchError::new("API_ERROR", msg).with_exit_code(1),
     }
 }
 
 /// Executes a parsed CLI command, emitting formatted output and returning the process exit code.
 pub async fn run(cli: Cli) -> ExitCode {
-    let io = Squelch::new(&cli.squelch, command_name(&cli.command));
+    let io = Squelch::new(&cli.squelch);
     match cli.command {
         Command::Dev(args) => match dev::run_dev(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => io.emit_error(&to_squelch_error(err)),
         },
         Command::Push(args) => push::run_push(&io, args).await,
-        Command::Domain(args) => domain::run_domain(&io, args).await,
         Command::Login(args) => {
             let res = oauth::run_login(args).await.map_err(to_squelch_error);
             io.finish(res, commands::render_login_human)

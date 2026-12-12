@@ -1,9 +1,0 @@
-import "./multiplayer/sync.js";
-import "./themes/dtcg.js";
-import "./triggers/index.js";
-import "./themes/index.js";
-import "./switcher/index.js";
-import "./multiplayer/index.js";
-import "./chat/index.js";
-import "./dock/index.js";
-import "./table/index.js";

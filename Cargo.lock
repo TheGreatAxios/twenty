@@ -1079,9 +1079,9 @@ dependencies = [
 
 [[package]]
 name = "squelch"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12d1304dd603a7e4f8aec403c0355bdb443c3bb4295974153796b644d8f08500"
+checksum = "6522be30aa2e4498c2d3577687b5ad577ddbc986cb8766212e8d89662aa418ba"
 dependencies = [
  "clap",
  "serde",
@@ -1294,7 +1294,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "twenty-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "twenty-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1580,10 +1580,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xtask"
-version = "0.1.0"
 
 [[package]]
 name = "yoke"

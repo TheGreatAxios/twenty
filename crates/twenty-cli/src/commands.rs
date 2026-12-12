@@ -10,9 +10,8 @@ use twenty_core::{
 };
 
 use crate::cli::{
-    ClientArgs, DbArgs, DbCommand, DbDeleteArgs, DbGetArgs, DbListArgs, DbPutArgs, DeleteArgs,
-    ListArgs, LogoutArgs, SignArgs, TokenArgs, TokenCommand, TokenCreateArgs, TokenListArgs,
-    TokenRevokeArgs, WhoamiArgs,
+    ClientArgs, DbDeleteArgs, DbGetArgs, DbListArgs, DbPutArgs, DeleteArgs, ListArgs, LogoutArgs,
+    SignArgs, TokenCreateArgs, TokenListArgs, TokenRevokeArgs, WhoamiArgs,
 };
 use crate::credentials::remove_host_credential;
 use crate::http_client::{check_empty_response, decode_json_response, prepare_client};
@@ -306,7 +305,7 @@ async fn fetch_db_collection(
 ) -> Result<DbListResponse, Error> {
     let (server_base, token, client) = prepare_client(client_args)?;
     let endpoint = format!(
-        "{server_base}/api/admin/db/{}/{}",
+        "{server_base}/api/db/{}/{}",
         percent_encode(slug),
         percent_encode(collection)
     );
@@ -347,7 +346,7 @@ pub(crate) async fn run_db_put(args: &DbPutArgs) -> Result<DbPutResponse, Error>
     let value = parse_json_or_at_file(&args.value)?;
     let (server_base, token, client) = prepare_client(&args.client)?;
     let endpoint = format!(
-        "{server_base}/api/admin/db/{}/{}",
+        "{server_base}/api/db/{}/{}",
         percent_encode(args.slug.as_str()),
         percent_encode(&args.collection)
     );
@@ -367,7 +366,7 @@ pub(crate) async fn run_db_put(args: &DbPutArgs) -> Result<DbPutResponse, Error>
 pub(crate) async fn run_db_delete(args: &DbDeleteArgs) -> Result<DbDeleteResponse, Error> {
     let (server_base, token, client) = prepare_client(&args.client)?;
     let endpoint = format!(
-        "{server_base}/api/admin/db/{}/{}/{}",
+        "{server_base}/api/db/{}/{}/{}",
         percent_encode(args.slug.as_str()),
         percent_encode(&args.collection),
         percent_encode(&args.key)
@@ -504,23 +503,6 @@ pub(crate) fn render_db_delete_human(resp: &DbDeleteResponse) -> String {
             "Key '{}/{}/{}' was not found.",
             resp.slug, resp.collection, resp.key
         )
-    }
-}
-
-pub(crate) fn token_command_name(args: &TokenArgs) -> &'static str {
-    match args.command {
-        TokenCommand::Create(_) => "twenty token create",
-        TokenCommand::List(_) => "twenty token list",
-        TokenCommand::Revoke(_) => "twenty token revoke",
-    }
-}
-
-pub(crate) fn db_command_name(args: &DbArgs) -> &'static str {
-    match args.command {
-        DbCommand::List(_) => "twenty db list",
-        DbCommand::Get(_) => "twenty db get",
-        DbCommand::Put(_) => "twenty db put",
-        DbCommand::Delete(_) => "twenty db delete",
     }
 }
 

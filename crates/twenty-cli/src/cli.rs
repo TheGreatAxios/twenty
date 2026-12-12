@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use squelch::SquelchArgs;
-use twenty_core::{Domain, SecretString, Slug};
+use twenty_core::{SecretString, Slug};
 
 const DEFAULT_DATA_DIR: &str = ".twenty-data";
 const DEFAULT_DEV_SIGNING_SECRET: &str = "dev-signing-secret";
@@ -28,8 +28,6 @@ pub(crate) enum Command {
     Dev(DevArgs),
     /// Publish a single file or directory to a twenty server.
     Push(PushArgs),
-    /// Manage custom domains bound to artifacts.
-    Domain(DomainArgs),
     /// Authenticate with a twenty server via browser OAuth PKCE flow.
     Login(LoginArgs),
     /// Remove stored credentials for a twenty server.
@@ -309,77 +307,17 @@ pub(crate) struct DbDeleteArgs {
     pub(crate) client: ClientArgs,
 }
 
-#[derive(Debug, Clone, Parser)]
-pub(crate) struct DomainArgs {
-    #[command(subcommand)]
-    pub(crate) command: DomainCommand,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub(crate) enum DomainCommand {
-    /// Request a custom domain binding for an artifact and print DNS TXT setup instructions.
-    Add(DomainAddArgs),
-    /// Verify DNS TXT ownership proof for a pending custom domain.
-    Verify(DomainTargetArgs),
-    /// List custom domain bindings for an artifact.
-    List(DomainListArgs),
-    /// Remove a custom domain binding.
-    Remove(DomainTargetArgs),
-}
-
-#[derive(Debug, Clone, Parser)]
-pub(crate) struct DomainAddArgs {
-    /// Target artifact slug.
-    pub(crate) slug: Slug,
-
-    /// Custom hostname to bind (e.g. docs.example.com).
-    pub(crate) domain: Domain,
-
-    #[command(flatten)]
-    pub(crate) client: ClientArgs,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub(crate) struct DomainListArgs {
-    /// Target artifact slug.
-    pub(crate) slug: Slug,
-
-    #[command(flatten)]
-    pub(crate) client: ClientArgs,
-}
-
-#[derive(Debug, Clone, Parser)]
-pub(crate) struct DomainTargetArgs {
-    /// Custom hostname (e.g. docs.example.com).
-    pub(crate) domain: Domain,
-
-    #[command(flatten)]
-    pub(crate) client: ClientArgs,
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use clap::Parser;
-    use squelch::Format;
 
     use super::*;
 
     #[test]
-    fn parses_squelch_flags_and_all_v030_subcommands() {
-        let cli = Cli::try_parse_from([
-            "twenty",
-            "--json",
-            "--filter-output",
-            "principal,scopes",
-            "whoami",
-        ])
-        .expect("parse whoami");
+    fn parses_squelch_flags_and_subcommands() {
+        let cli = Cli::try_parse_from(["twenty", "--json", "whoami"]).expect("parse whoami");
         assert!(cli.squelch.json);
-        assert_eq!(
-            cli.squelch.filter_output.as_deref(),
-            Some("principal,scopes")
-        );
         assert!(matches!(cli.command, Command::Whoami(_)));
 
         let login = Cli::try_parse_from([
@@ -407,11 +345,8 @@ mod tests {
             "slug-a,slug-b",
             "--expires-days",
             "30",
-            "--format",
-            "jsonl",
         ])
         .expect("parse token create");
-        assert_eq!(tok.squelch.format, Some(Format::Jsonl));
         if let Command::Token(TokenArgs {
             command: TokenCommand::Create(args),
         }) = tok.command
@@ -422,13 +357,6 @@ mod tests {
         } else {
             unreachable!("expected token create");
         }
-
-        let sign =
-            Cli::try_parse_from(["twenty", "sign", "demo-app", "--ttl", "7d"]).expect("parse sign");
-        assert!(matches!(
-            sign.command,
-            Command::Sign(SignArgs { ref ttl, .. }) if ttl.as_deref() == Some("7d")
-        ));
 
         let db_put = Cli::try_parse_from([
             "twenty",

@@ -1,0 +1,339 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value as JsonValue;
+
+use crate::traits::{AssetStore, ClockFn, StateStore};
+use crate::types::{Artifact, Error, MemberRecord, OAuthCodeRecord, TokenRecord};
+use crate::validate::{BlobKey, Email, Slug};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_methods)]
+pub fn system_clock() -> ClockFn {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Returns a controllable clock handle and its [`ClockFn`] for deterministic tests.
+pub fn fixed_clock(initial_unix: i64) -> (Arc<AtomicI64>, ClockFn) {
+    let now = Arc::new(AtomicI64::new(initial_unix));
+    let reader = Arc::clone(&now);
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::arc_with_non_send_sync)]
+    let clock: ClockFn = Arc::new(move || reader.load(Ordering::Relaxed));
+    #[cfg(not(target_arch = "wasm32"))]
+    let clock: ClockFn = Arc::new(move || reader.load(Ordering::Relaxed));
+    (now, clock)
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryAssets {
+    inner: RwLock<BTreeMap<BlobKey, (Vec<u8>, String)>>,
+}
+
+impl InMemoryAssets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl AssetStore for InMemoryAssets {
+    async fn put(&self, key: &BlobKey, bytes: &[u8], content_type: &str) -> Result<(), Error> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("asset store lock poisoned".to_string()))?;
+        guard.insert(key.clone(), (bytes.to_vec(), content_type.to_string()));
+        Ok(())
+    }
+
+    async fn get(&self, key: &BlobKey) -> Result<Option<(Vec<u8>, String)>, Error> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("asset store lock poisoned".to_string()))?;
+        Ok(guard.get(key).cloned())
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), Error> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("asset store lock poisoned".to_string()))?;
+        guard.remove(key);
+        Ok(())
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<BlobKey>, Error> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("asset store lock poisoned".to_string()))?;
+        Ok(guard
+            .keys()
+            .filter(|k| k.as_str().starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    async fn delete_prefix(&self, slug: &Slug) -> Result<(), Error> {
+        let prefix = format!("{slug}/");
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("asset store lock poisoned".to_string()))?;
+        guard.retain(|k, _| !k.as_str().starts_with(&prefix));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct StateInner {
+    artifacts: BTreeMap<Slug, Artifact>,
+    members: BTreeMap<Email, MemberRecord>,
+    tokens_by_hash: BTreeMap<String, TokenRecord>,
+    oauth_codes: BTreeMap<String, OAuthCodeRecord>,
+    kv: BTreeMap<String, BTreeMap<String, JsonValue>>,
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryState {
+    inner: RwLock<StateInner>,
+}
+
+impl InMemoryState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl StateStore for InMemoryState {
+    async fn put_artifact(&self, artifact: &Artifact) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.artifacts.insert(artifact.slug.clone(), artifact.clone());
+        Ok(())
+    }
+
+    async fn get_artifact(&self, slug: &Slug) -> Result<Option<Artifact>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.artifacts.get(slug).cloned())
+    }
+
+    async fn list_artifacts(&self, owner: Option<&str>) -> Result<Vec<Artifact>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.artifacts
+            .values()
+            .filter(|a| owner.map_or(true, |o| a.owner == o))
+            .cloned()
+            .collect())
+    }
+
+    async fn delete_artifact(&self, slug: &Slug) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.artifacts.remove(slug);
+        Ok(())
+    }
+
+    async fn put_member(&self, member: &MemberRecord) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.members.insert(member.email.clone(), member.clone());
+        Ok(())
+    }
+
+    async fn get_member(&self, email: &Email) -> Result<Option<MemberRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.members.get(email).cloned())
+    }
+
+    async fn list_members(&self) -> Result<Vec<MemberRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.members.values().cloned().collect())
+    }
+
+    async fn delete_member(&self, email: &Email) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.members.remove(email).is_some())
+    }
+
+    async fn create_token(&self, token_hash: &str, record: &TokenRecord) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.tokens_by_hash
+            .insert(token_hash.to_string(), record.clone());
+        Ok(())
+    }
+
+    async fn lookup_token_by_hash(&self, token_hash: &str) -> Result<Option<TokenRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.tokens_by_hash.get(token_hash).cloned())
+    }
+
+    async fn list_tokens(&self) -> Result<Vec<TokenRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let mut list: Vec<TokenRecord> = g.tokens_by_hash.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(list)
+    }
+
+    async fn revoke_token(&self, id: &str, revoked_at: i64) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        for record in g.tokens_by_hash.values_mut() {
+            if record.id == id && record.revoked_at.is_none() {
+                record.revoked_at = Some(revoked_at);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn revoke_tokens_for_principal(
+        &self,
+        principal_email: &str,
+        revoked_at: i64,
+    ) -> Result<u64, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let mut count = 0_u64;
+        for record in g.tokens_by_hash.values_mut() {
+            if record.principal.eq_ignore_ascii_case(principal_email) && record.revoked_at.is_none()
+            {
+                record.revoked_at = Some(revoked_at);
+                count = count.saturating_add(1);
+            }
+        }
+        g.oauth_codes
+            .retain(|_, code| !code.principal.eq_ignore_ascii_case(principal_email));
+        Ok(count)
+    }
+
+    async fn put_oauth_code(&self, code: &OAuthCodeRecord) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.oauth_codes.insert(code.code_hash.clone(), code.clone());
+        Ok(())
+    }
+
+    async fn consume_oauth_code(
+        &self,
+        code_hash: &str,
+        now_unix: i64,
+    ) -> Result<Option<OAuthCodeRecord>, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let Some(record) = g.oauth_codes.remove(code_hash) else {
+            return Ok(None);
+        };
+        if record.expires_at <= now_unix {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.kv.get(slug).and_then(|m| m.get(key)).cloned())
+    }
+
+    async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.kv.entry(slug.to_string())
+            .or_default()
+            .insert(key.to_string(), value.clone());
+        Ok(())
+    }
+
+    async fn kv_list(&self, slug: &str, prefix: &str) -> Result<Vec<(String, JsonValue)>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let Some(map) = g.kv.get(slug) else {
+            return Ok(Vec::new());
+        };
+        Ok(map
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
+
+    async fn kv_delete(&self, slug: &str, key: &str) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.kv.get_mut(slug).is_some_and(|m| m.remove(key).is_some()))
+    }
+
+    async fn kv_delete_slug(&self, slug: &str) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.kv.remove(slug);
+        Ok(())
+    }
+}

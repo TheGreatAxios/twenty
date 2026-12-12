@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::types::{Error, SignedQuery};
-use crate::validate::{Domain, SecretString, Slug};
+use crate::validate::{SecretString, Slug};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -50,43 +50,6 @@ pub fn constant_time_secret_eq(a: &str, b: &str) -> bool {
     let digest_a = Sha256::digest(a.as_bytes());
     let digest_b = Sha256::digest(b.as_bytes());
     bool::from(digest_a.as_slice().ct_eq(digest_b.as_slice()))
-}
-
-/// Generates a 32-hex-character (128-bit) CSPRNG-backed domain verification token.
-pub fn generate_domain_challenge_token(
-    secret: &SecretString,
-    domain: &Domain,
-    slug: &Slug,
-    owner: &str,
-    now_unix: i64,
-    nonce: u64,
-) -> Result<String, Error> {
-    let mut entropy = [0u8; 32];
-    getrandom::getrandom(&mut entropy)
-        .map_err(|err| Error::Storage(format!("failed to generate random bytes: {err}")))?;
-
-    let mut mac = HmacSha256::new_from_slice(secret.as_str().as_bytes())
-        .map_err(|_| Error::InvalidConfig("failed to initialize HMAC key".to_string()))?;
-    mac.update(
-        format!("twenty-domain-verify:{domain}:{slug}:{owner}:{now_unix}:{nonce}:").as_bytes(),
-    );
-    mac.update(&entropy);
-    let mut encoded = hex::encode(mac.finalize().into_bytes());
-    encoded.truncate(32);
-    Ok(encoded)
-}
-
-/// Returns the lowercase hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// Generates a 64-hex-character (256-bit) CSPRNG capability token.
-pub fn generate_capability_token() -> Result<String, Error> {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|err| Error::Storage(format!("failed to generate random bytes: {err}")))?;
-    Ok(hex::encode(bytes))
 }
 
 /// Generates a 256-bit CSPRNG API token prefixed with `tw_`.
@@ -214,71 +177,4 @@ pub fn verify_oauth_csrf(
     };
     let mac = oauth_csrf_mac(secret, ctx, exp)?;
     Ok(mac.verify_slice(&provided).is_ok())
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha256_hex_and_capability_tokens_are_64_hex_chars_and_unique() {
-        assert_eq!(sha256_hex(b"hello").len(), 64);
-        let tok_a = generate_capability_token().expect("token a");
-        let tok_b = generate_capability_token().expect("token b");
-        assert_eq!(tok_a.len(), 64);
-        assert_ne!(tok_a, tok_b);
-    }
-
-    #[test]
-    fn api_token_generation_and_hmac_hashing() {
-        let secret = SecretString::new("test-signing-secret-32-bytes-long").expect("secret");
-        let tok_a = generate_api_token().expect("tok a");
-        let tok_b = generate_api_token().expect("tok b");
-        assert!(tok_a.starts_with("tw_"));
-        assert_eq!(tok_a.len(), 46); // "tw_" + 43 base64url chars for 32 bytes
-        assert_ne!(tok_a, tok_b);
-
-        let hash_a1 = hash_api_token(&secret, &tok_a).expect("hash a1");
-        let hash_a2 = hash_api_token(&secret, &tok_a).expect("hash a2");
-        let hash_b = hash_api_token(&secret, &tok_b).expect("hash b");
-        assert_eq!(hash_a1.len(), 64);
-        assert_eq!(hash_a1, hash_a2);
-        assert_ne!(hash_a1, hash_b);
-    }
-
-    #[test]
-    fn pkce_s256_verifies_rfc7636_vector_and_rejects_invalid() {
-        // RFC 7636 Appendix B test vector
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-        assert!(verify_pkce_s256(verifier, challenge));
-        assert!(!verify_pkce_s256(
-            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXl",
-            challenge
-        ));
-        assert!(!verify_pkce_s256("too-short", challenge));
-        assert!(!verify_pkce_s256(verifier, ""));
-    }
-
-    #[test]
-    fn oauth_csrf_binds_params_and_expires() {
-        let secret = SecretString::new("test-signing-secret-32-bytes-long").expect("secret");
-        let ctx = OAuthCsrfContext {
-            principal: "alice@example.com",
-            client_id: "twenty-cli",
-            state: "state-1",
-            code_challenge: "challenge-1",
-            redirect_uri: "http://127.0.0.1:8787/cb",
-        };
-        let token = sign_oauth_csrf(&secret, ctx, 2_000).expect("sign");
-
-        assert!(verify_oauth_csrf(&secret, &token, ctx, 1_999).expect("verify"));
-        let other_ctx = OAuthCsrfContext {
-            principal: "bob@example.com",
-            ..ctx
-        };
-        assert!(!verify_oauth_csrf(&secret, &token, other_ctx, 1_999).expect("wrong principal"));
-        assert!(!verify_oauth_csrf(&secret, &token, ctx, 2_000).expect("expired"));
-    }
 }

@@ -1,7 +1,7 @@
 [package]
 name = "twenty-core"
-version = "0.3.2"
-description = "Pure, runtime-agnostic core protocol, plugins, and HTTP router for twenty"
+version = "0.4.0"
+description = "Pure, runtime-agnostic core protocol and HTTP router for twenty"
 homepage = "https://twenty.sh"
 readme = "../../README.md"
 keywords = ["self-hosted", "static-site", "http", "wasm", "cloudflare-workers"]

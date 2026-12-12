@@ -2,7 +2,6 @@
 members = [
     "crates/twenty-core",
     "crates/twenty-cli",
-    "xtask",
 ]
 exclude = [
     "crates/twenty-worker",

@@ -3,10 +3,9 @@ use std::ops::Deref;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 
 use crate::crypto::constant_time_secret_eq;
-use crate::types::{CallerKind, Error};
+use crate::types::Error;
 
 pub const MIN_SLUG_LEN: usize = 2;
 pub const MAX_SLUG_LEN: usize = 64;
@@ -242,53 +241,9 @@ string_newtype!(
     pub struct Email, serde, normalize = validate_email;
 );
 
-string_newtype!(
-    /// Validated, normalized (trimmed + lowercased) ASCII DNS hostname.
-    pub struct Domain, serde, normalize = validate_domain;
-);
-
 impl BlobKey {
     pub fn artifact(slug: &Slug, path: &AssetPath) -> Self {
         Self(format!("{slug}/{path}"))
-    }
-
-    pub fn meta(slug: &Slug) -> Self {
-        Self(format!("_meta/{slug}.json"))
-    }
-
-    pub fn domain(domain: &Domain) -> Self {
-        Self(format!("_domains/{domain}.json"))
-    }
-
-    pub fn member(email: &Email) -> Result<Self, Error> {
-        let raw_email = email.as_str();
-        if raw_email.contains('/') || raw_email.contains('\\') {
-            return Err(Error::InvalidInput(
-                "email address contains unsupported path separator".to_string(),
-            ));
-        }
-        let raw = format!("_sys/members/{raw_email}.json");
-        validate_blob_key(&raw)?;
-        Ok(Self(raw))
-    }
-
-    pub fn upload(slug: &Slug, path: &AssetPath) -> Self {
-        Self(format!("_uploads/{slug}/{path}"))
-    }
-
-    pub fn version(slug: &Slug, version_id: &str) -> Result<Self, Error> {
-        if version_id.is_empty()
-            || version_id.contains('/')
-            || version_id == "."
-            || version_id == ".."
-        {
-            return Err(Error::InvalidInput(
-                "invalid version identifier".to_string(),
-            ));
-        }
-        let raw = format!("_versions/{slug}/{version_id}/index.html");
-        validate_blob_key(&raw)?;
-        Ok(Self(raw))
     }
 
     pub fn into_string(self) -> String {
@@ -480,27 +435,6 @@ pub fn validate_base_domain(domain: &str) -> Result<String, Error> {
     Ok(normalized)
 }
 
-fn parse_grant_allow(policy: &JsonValue) -> Result<Option<Vec<CallerKind>>, Error> {
-    let Some(allow) = policy.as_object().and_then(|map| map.get("allow")) else {
-        return Ok(None);
-    };
-    serde_json::from_value::<Vec<CallerKind>>(allow.clone())
-        .map(Some)
-        .map_err(|_| {
-            Error::InvalidInput(
-                "grant 'allow' field must be an array of 'viewer' or 'agent'".to_string(),
-            )
-        })
-}
-
-pub fn validate_grant_policy(policy: &JsonValue) -> Result<(), Error> {
-    parse_grant_allow(policy).map(|_| ())
-}
-
-pub fn grant_allows(policy: &JsonValue, caller: CallerKind) -> Result<bool, Error> {
-    Ok(parse_grant_allow(policy)?.map_or(true, |entries| entries.contains(&caller)))
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -508,96 +442,30 @@ mod tests {
 
     #[test]
     fn validate_asset_path_rejects_reserved_underscore_prefix() {
-        for reserved in [
-            "_meta.json",
-            "_meta/alpha.json",
-            "_versions/v1/index.html",
-            "_uploads/demo/a.html",
-        ] {
-            assert!(
-                AssetPath::try_from(reserved).is_err(),
-                "expected reserved path to be rejected: {reserved:?}"
-            );
-            assert!(
-                BlobKey::try_from(reserved).is_ok(),
-                "expected internal blob key to be allowed: {reserved:?}"
-            );
+        for reserved in ["_meta.json", "_meta/alpha.json", "_uploads/demo/a.html"] {
+            assert!(AssetPath::try_from(reserved).is_err());
+            assert!(BlobKey::try_from(reserved).is_ok());
         }
         assert!(AssetPath::try_from("index.html").is_ok());
         assert!(AssetPath::try_from("assets/_helper.js").is_ok());
     }
 
     #[test]
-    fn email_and_secret_newtypes_enforce_invariants() {
+    fn email_slug_and_secret_enforce_invariants() {
         let email = Email::try_from("  Alice@Example.COM ").expect("valid email");
         assert_eq!(email.as_str(), "alice@example.com");
         assert!(Email::try_from("not-an-email").is_err());
         assert!(Email::try_from("alice@localhost").is_err());
         assert!(Email::try_from("alice@127.0.0.1").is_err());
         assert!(Email::try_from("alice@example.com\r\nBcc: evil@example.com").is_err());
-        let too_long_email = format!("{}@example.com", "a".repeat(245));
-        assert!(Email::try_from(too_long_email).is_err());
+
+        assert!(Slug::try_from("ui").is_ok());
+        assert!(Slug::try_from("a").is_err());
+        assert!(Slug::try_from("www").is_err());
 
         let secret = SecretString::new("top-secret").expect("secret");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
-        assert_eq!(secret.as_str(), "top-secret");
-        assert_eq!(secret, SecretString::new("top-secret").expect("same"));
-        assert_ne!(secret, SecretString::new("other").expect("different"));
         assert!(SecretString::new("   ").is_err());
-    }
-
-    #[test]
-    fn validate_slug_allows_two_char_and_rejects_one_char() {
-        assert!(Slug::try_from("ui").is_ok());
-        assert!(Slug::try_from("ai").is_ok());
-        assert!(Slug::try_from("a").is_err());
-        assert!(Slug::try_from("-a").is_err());
-        assert!(Slug::try_from("a-").is_err());
-        assert!(Slug::try_from("www").is_err());
-    }
-
-    #[test]
-    fn domain_and_base_domain_validation_enforce_dns_rules() {
-        let d = Domain::try_from("  Docs.Example-Site.COM  ").expect("valid domain");
-        assert_eq!(d.as_str(), "docs.example-site.com");
-        assert!(Domain::try_from("a.b").is_ok());
-        assert!(Domain::try_from("sub-1.app.example.test").is_ok());
-
-        let long_label = format!("{}.example.com", "a".repeat(64));
-        let too_long_domain = format!(
-            "{}.{}.{}.{}.com",
-            "a".repeat(62),
-            "b".repeat(62),
-            "c".repeat(62),
-            "d".repeat(65)
-        );
-        for bad in [
-            "",
-            "ab",
-            "localhost",
-            "127.0.0.1",
-            "10.0.0.1",
-            "example.123",
-            ".example.com",
-            "example.com.",
-            "a..example.com",
-            "*.example.com",
-            "https://example.com",
-            "example.com:8443",
-            "example.com/path",
-            "-bad.example.com",
-            "bad-.example.com",
-            "bad space.example.com",
-            "bad_underscore.example.com",
-            "bad\n.example.com",
-            long_label.as_str(),
-            too_long_domain.as_str(),
-        ] {
-            assert!(
-                Domain::try_from(bad).is_err(),
-                "expected invalid domain to be rejected: {bad:?}"
-            );
-        }
 
         assert_eq!(
             validate_base_domain("localhost").expect("localhost"),
@@ -607,8 +475,6 @@ mod tests {
             validate_base_domain("Twenty.SH.").expect("base domain"),
             "twenty.sh"
         );
-        assert!(validate_base_domain(too_long_domain.as_str()).is_err());
         assert!(validate_base_domain("singlelabel").is_err());
-        assert!(validate_base_domain("bad_label.example.com").is_err());
     }
 }

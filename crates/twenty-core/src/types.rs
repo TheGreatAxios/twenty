@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::validate::{AssetPath, Domain, Email, SecretString, Slug};
+use crate::validate::{AssetPath, Email, SecretString, Slug};
 
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -129,51 +129,6 @@ impl MemberRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CallerKind {
-    Viewer,
-    Agent,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum DomainStatus {
-    Pending {
-        token: String,
-        created_at: i64,
-    },
-    Verified {
-        verified_at: i64,
-        last_checked_at: i64,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomainBinding {
-    pub domain: Domain,
-    pub slug: Slug,
-    pub owner: String,
-    pub state: DomainStatus,
-}
-
-impl DomainBinding {
-    pub fn is_verified(&self) -> bool {
-        matches!(self.state, DomainStatus::Verified { .. })
-    }
-
-    pub fn txt_host(&self) -> String {
-        format!("_twenty.{}", self.domain.as_str())
-    }
-
-    pub fn expected_txt_value(&self) -> Option<String> {
-        match &self.state {
-            DomainStatus::Pending { token, .. } => Some(format!("twenty-verify={token}")),
-            DomainStatus::Verified { .. } => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
     pub slug: Slug,
@@ -223,32 +178,6 @@ pub struct ServeResponse {
     pub bytes: Vec<u8>,
     pub content_type: String,
     pub headers: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KvWriteOutcome {
-    Written,
-    AlreadyExists,
-    LimitExceeded,
-}
-
-#[derive(Debug, Clone)]
-pub struct PluginContext {
-    pub slug: Slug,
-    pub owner: String,
-    pub principal: Option<Principal>,
-    pub caller: CallerKind,
-    pub grant_policy: JsonValue,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PluginCall<'a> {
-    pub slug: &'a Slug,
-    pub plugin_id: &'a str,
-    pub method: &'a str,
-    pub body: &'a [u8],
-    pub caller: CallerKind,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,8 +238,6 @@ pub enum Error {
     InvalidConfig(String),
     #[error("storage error: {0}")]
     Storage(String),
-    #[error("plugin error: {0}")]
-    Plugin(String),
 }
 
 impl Error {
@@ -321,7 +248,7 @@ impl Error {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::PayloadTooLarge { .. } => 413,
-            Self::InvalidConfig(_) | Self::Storage(_) | Self::Plugin(_) => 500,
+            Self::InvalidConfig(_) | Self::Storage(_) => 500,
         }
     }
 }

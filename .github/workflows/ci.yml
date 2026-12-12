@@ -18,5 +18,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace checks
-        run: cargo xtask check
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy worker (wasm32)
+        run: cargo clippy --manifest-path crates/twenty-worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use twenty_core::http::{percent_decode_form, percent_encode};
-use twenty_core::{constant_time_secret_eq, Clock, Error, OAuthTokenResponse, SystemClock};
+use twenty_core::{constant_time_secret_eq, system_clock, Error, OAuthTokenResponse};
 
 use crate::cli::LoginArgs;
 use crate::credentials::{normalize_server_url, save_host_credential, StoredCredential};
@@ -289,7 +289,7 @@ pub(crate) async fn run_login(args: LoginArgs) -> Result<LoginResult, Error> {
         .map_err(|err| Error::Storage(format!("OAuth token exchange failed: {err}")))?;
 
     let token_resp: OAuthTokenResponse = decode_json_response(resp, "oauth token exchange").await?;
-    let now = SystemClock.now_unix();
+    let now = (system_clock())();
     let expires_at = now.saturating_add(token_resp.expires_in);
     let saved_path = save_host_credential(
         &server_base,

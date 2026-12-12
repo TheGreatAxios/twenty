@@ -1,6 +1,6 @@
 use std::fmt;
 
-use twenty_core::{BlobKey, BlobStore, Error, Slug};
+use twenty_core::{AssetStore, BlobKey, Error, Slug};
 use worker::send::SendWrapper;
 use worker::{Bucket, HttpMetadata};
 
@@ -8,19 +8,19 @@ const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 const MAX_DELETE_BATCH: usize = 1_000;
 const MAX_LIST_PAGES: usize = 100;
 
-/// Cloudflare R2 implementation of [`BlobStore`].
+/// Cloudflare R2 implementation of [`AssetStore`].
 #[derive(Clone)]
-pub(crate) struct R2BlobStore {
+pub(crate) struct R2AssetStore {
     bucket: SendWrapper<Bucket>,
 }
 
-impl fmt::Debug for R2BlobStore {
+impl fmt::Debug for R2AssetStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("R2BlobStore").finish_non_exhaustive()
+        f.debug_struct("R2AssetStore").finish_non_exhaustive()
     }
 }
 
-impl R2BlobStore {
+impl R2AssetStore {
     pub(crate) fn new(bucket: Bucket) -> Self {
         Self {
             bucket: SendWrapper::new(bucket),
@@ -30,7 +30,7 @@ impl R2BlobStore {
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-impl BlobStore for R2BlobStore {
+impl AssetStore for R2AssetStore {
     async fn put(&self, key: &BlobKey, bytes: &[u8], content_type: &str) -> Result<(), Error> {
         let metadata = HttpMetadata {
             content_type: Some(content_type.to_string()),
