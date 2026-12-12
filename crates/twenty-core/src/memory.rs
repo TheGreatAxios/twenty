@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value as JsonValue;
 
 use crate::traits::{AssetStore, ClockFn, StateStore};
-use crate::types::{Artifact, Error, MemberRecord, OAuthCodeRecord, TokenRecord};
+use crate::types::{
+    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+};
 use crate::validate::{BlobKey, Email, Slug};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +105,8 @@ struct StateInner {
     members: BTreeMap<Email, MemberRecord>,
     tokens_by_hash: BTreeMap<String, TokenRecord>,
     oauth_codes: BTreeMap<String, OAuthCodeRecord>,
+    passkeys: BTreeMap<String, PasskeyRecord>,
+    webauthn_challenges: BTreeMap<String, WebAuthnChallenge>,
     kv: BTreeMap<String, BTreeMap<String, JsonValue>>,
 }
 
@@ -284,6 +288,119 @@ impl StateStore for InMemoryState {
             return Ok(None);
         }
         Ok(Some(record))
+    }
+
+    async fn put_webauthn_challenge(
+        &self,
+        challenge: &WebAuthnChallenge,
+        now_unix: i64,
+    ) -> Result<(), Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.webauthn_challenges
+            .retain(|_, existing| existing.expires_at > now_unix);
+        g.webauthn_challenges
+            .insert(challenge.challenge.clone(), challenge.clone());
+        Ok(())
+    }
+
+    async fn consume_webauthn_challenge(
+        &self,
+        challenge: &str,
+        expected_purpose: &str,
+        now_unix: i64,
+    ) -> Result<Option<WebAuthnChallenge>, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let Some(record) = g.webauthn_challenges.remove(challenge) else {
+            return Ok(None);
+        };
+        if record.expires_at <= now_unix || record.purpose != expected_purpose {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    async fn create_passkey(&self, record: &PasskeyRecord) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        if g.passkeys.contains_key(&record.credential_id) {
+            return Ok(false);
+        }
+        g.passkeys
+            .insert(record.credential_id.clone(), record.clone());
+        Ok(true)
+    }
+
+    async fn get_passkey(&self, credential_id: &str) -> Result<Option<PasskeyRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.passkeys.get(credential_id).cloned())
+    }
+
+    async fn list_passkeys_for_email(&self, email: &str) -> Result<Vec<PasskeyRecord>, Error> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let mut list: Vec<PasskeyRecord> = g
+            .passkeys
+            .values()
+            .filter(|pk| pk.email.eq_ignore_ascii_case(email))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.credential_id.cmp(&b.credential_id))
+        });
+        Ok(list)
+    }
+
+    async fn update_passkey_sign_count(
+        &self,
+        credential_id: &str,
+        sign_count: u32,
+    ) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let Some(record) = g.passkeys.get_mut(credential_id) else {
+            return Ok(false);
+        };
+        if sign_count > 0 && sign_count <= record.sign_count {
+            return Ok(false);
+        }
+        record.sign_count = sign_count;
+        Ok(true)
+    }
+
+    async fn delete_passkey_for_email(
+        &self,
+        credential_id: &str,
+        email: &str,
+    ) -> Result<bool, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        let owns = g
+            .passkeys
+            .get(credential_id)
+            .is_some_and(|pk| pk.email.eq_ignore_ascii_case(email));
+        if !owns {
+            return Ok(false);
+        }
+        Ok(g.passkeys.remove(credential_id).is_some())
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {

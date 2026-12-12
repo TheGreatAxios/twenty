@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod db;
 pub mod http;
 pub mod memory;
+pub mod passkey;
 pub mod security_headers;
 pub mod service;
 pub mod traits;
@@ -31,6 +32,7 @@ pub use http::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use memory::system_clock;
 pub use memory::{fixed_clock, InMemoryAssets, InMemoryState};
+pub use passkey::{PasskeySummary, VerifiedRegistration, WEBAUTHN_CHALLENGE_TTL_SECS};
 pub use security_headers::{build_security_headers, validate_csp_origin, GRANTED_CSP, STRICT_CSP};
 pub use service::{
     Twenty, DEFAULT_OAUTH_TOKEN_TTL_SECS, DEFAULT_SIGNED_LINK_TTL_SECS, MAX_SIGNED_LINK_TTL_SECS,
@@ -38,9 +40,10 @@ pub use service::{
 };
 pub use traits::{AssetStore, ClockFn, DynAssetStore, DynStateStore, StateStore};
 pub use types::{
-    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, Principal,
-    PrincipalInfo, PublishAsset, PublishRequest, PublishResponse, ServeResponse, ServiceConfig,
-    SignedLinkResponse, SignedQuery, TokenRecord, Visibility, DEFAULT_MAX_UPLOAD_BYTES,
+    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, PasskeyRecord,
+    Principal, PrincipalInfo, PublishAsset, PublishRequest, PublishResponse, ServeResponse,
+    ServiceConfig, SignedLinkResponse, SignedQuery, TokenRecord, Visibility, WebAuthnChallenge,
+    DEFAULT_MAX_UPLOAD_BYTES,
 };
 pub use validate::{
     validate_asset_path, validate_base_domain, validate_blob_key, validate_content_type,

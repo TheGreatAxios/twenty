@@ -3,7 +3,8 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use twenty_core::{
-    Artifact, Email, Error, MemberRecord, OAuthCodeRecord, Slug, StateStore, TokenRecord,
+    Artifact, Email, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, Slug, StateStore,
+    TokenRecord, WebAuthnChallenge,
 };
 use wasm_bindgen::JsValue;
 use worker::send::SendWrapper;
@@ -85,6 +86,31 @@ struct AuthRevokePrincipalTokensResponse {
 #[derive(Debug, Deserialize)]
 struct AuthConsumeOAuthCodeResponse {
     record: Option<OAuthCodeRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthConsumeWebAuthnChallengeResponse {
+    record: Option<WebAuthnChallenge>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthCreatePasskeyResponse {
+    inserted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthGetPasskeyResponse {
+    record: Option<PasskeyRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthListPasskeysResponse {
+    passkeys: Vec<PasskeyRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthUpdatePasskeySignCountResponse {
+    updated: bool,
 }
 
 fn build_url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String, Error> {
@@ -459,6 +485,119 @@ impl StateStore for DoStateStore {
         let parsed: AuthConsumeOAuthCodeResponse = serde_json::from_slice(&bytes)
             .map_err(|err| Error::Storage(format!("failed to decode DO oauth consume: {err}")))?;
         Ok(parsed.record)
+    }
+
+    async fn put_webauthn_challenge(
+        &self,
+        challenge: &WebAuthnChallenge,
+        now_unix: i64,
+    ) -> Result<(), Error> {
+        let url = format!("{DO_BASE_URL}/auth/webauthn/challenges/put");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "challenge": challenge, "now_unix": now_unix }),
+        )?;
+        let _ = self.send_do_request(AUTH_DO_NAME, req).await?;
+        Ok(())
+    }
+
+    async fn consume_webauthn_challenge(
+        &self,
+        challenge: &str,
+        expected_purpose: &str,
+        now_unix: i64,
+    ) -> Result<Option<WebAuthnChallenge>, Error> {
+        let url = format!("{DO_BASE_URL}/auth/webauthn/challenges/consume");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({
+                "challenge": challenge,
+                "expected_purpose": expected_purpose,
+                "now_unix": now_unix,
+            }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthConsumeWebAuthnChallengeResponse =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                Error::Storage(format!(
+                    "failed to decode DO webauthn challenge consume: {err}"
+                ))
+            })?;
+        Ok(parsed.record)
+    }
+
+    async fn create_passkey(&self, record: &PasskeyRecord) -> Result<bool, Error> {
+        let url = format!("{DO_BASE_URL}/auth/passkeys/create");
+        let body = serde_json::to_value(record)
+            .map_err(|err| Error::Storage(format!("failed to encode passkey: {err}")))?;
+        let req = build_json_request(Method::Post, &url, &body)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthCreatePasskeyResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO passkey create: {err}")))?;
+        Ok(parsed.inserted)
+    }
+
+    async fn get_passkey(&self, credential_id: &str) -> Result<Option<PasskeyRecord>, Error> {
+        let url = build_url_with_query(
+            &format!("{DO_BASE_URL}/auth/passkeys/get"),
+            &[("credential_id", credential_id)],
+        )?;
+        let req = build_empty_request(Method::Get, &url)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthGetPasskeyResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO passkey get: {err}")))?;
+        Ok(parsed.record)
+    }
+
+    async fn list_passkeys_for_email(&self, email: &str) -> Result<Vec<PasskeyRecord>, Error> {
+        let url = build_url_with_query(
+            &format!("{DO_BASE_URL}/auth/passkeys/list"),
+            &[("email", email)],
+        )?;
+        let req = build_empty_request(Method::Get, &url)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthListPasskeysResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO passkey list: {err}")))?;
+        Ok(parsed.passkeys)
+    }
+
+    async fn update_passkey_sign_count(
+        &self,
+        credential_id: &str,
+        sign_count: u32,
+    ) -> Result<bool, Error> {
+        let url = format!("{DO_BASE_URL}/auth/passkeys/sign-count");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({ "credential_id": credential_id, "sign_count": sign_count }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthUpdatePasskeySignCountResponse =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                Error::Storage(format!(
+                    "failed to decode DO passkey sign_count update: {err}"
+                ))
+            })?;
+        Ok(parsed.updated)
+    }
+
+    async fn delete_passkey_for_email(
+        &self,
+        credential_id: &str,
+        email: &str,
+    ) -> Result<bool, Error> {
+        let url = build_url_with_query(
+            &format!("{DO_BASE_URL}/auth/passkeys/delete"),
+            &[("credential_id", credential_id), ("email", email)],
+        )?;
+        let req = build_empty_request(Method::Delete, &url)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: KvDeleteResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO passkey delete: {err}")))?;
+        Ok(parsed.deleted)
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {

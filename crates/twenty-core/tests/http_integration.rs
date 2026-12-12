@@ -613,3 +613,734 @@ async fn db_three_modes_and_root_api_work_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+fn cbor_uint(out: &mut Vec<u8>, major: u8, val: u64) {
+    let m = major << 5;
+    if val < 24 {
+        out.push(m | u8::try_from(val).expect("u8"));
+    } else if let Ok(v) = u8::try_from(val) {
+        out.push(m | 0x18);
+        out.push(v);
+    } else if let Ok(v) = u16::try_from(val) {
+        out.push(m | 0x19);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        out.push(m | 0x1a);
+        out.extend_from_slice(&u32::try_from(val).expect("u32").to_be_bytes());
+    }
+}
+
+fn build_test_attestation(
+    rp_id: &str,
+    flags: u8,
+    sign_count: u32,
+    cred_id: &[u8],
+    signing_key: &p256::ecdsa::SigningKey,
+) -> String {
+    let point = signing_key.verifying_key().to_encoded_point(false);
+    let x = point.x().expect("x").as_slice();
+    let y = point.y().expect("y").as_slice();
+
+    let mut cose = Vec::new();
+    cbor_uint(&mut cose, 5, 5);
+    cbor_uint(&mut cose, 0, 1);
+    cbor_uint(&mut cose, 0, 2);
+    cbor_uint(&mut cose, 0, 3);
+    cbor_uint(&mut cose, 1, 6); // -7 ES256
+    cbor_uint(&mut cose, 1, 0); // -1 crv
+    cbor_uint(&mut cose, 0, 1); // P-256
+    cbor_uint(&mut cose, 1, 1); // -2 x
+    cbor_uint(&mut cose, 2, x.len() as u64);
+    cose.extend_from_slice(x);
+    cbor_uint(&mut cose, 1, 2); // -3 y
+    cbor_uint(&mut cose, 2, y.len() as u64);
+    cose.extend_from_slice(y);
+
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    auth_data.push(flags);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+    auth_data.extend_from_slice(&[0u8; 16]);
+    auth_data.extend_from_slice(&u16::try_from(cred_id.len()).expect("u16").to_be_bytes());
+    auth_data.extend_from_slice(cred_id);
+    auth_data.extend_from_slice(&cose);
+
+    let mut att = Vec::new();
+    cbor_uint(&mut att, 5, 3);
+    cbor_uint(&mut att, 3, 3);
+    att.extend_from_slice(b"fmt");
+    cbor_uint(&mut att, 3, 4);
+    att.extend_from_slice(b"none");
+    cbor_uint(&mut att, 3, 7);
+    att.extend_from_slice(b"attStmt");
+    cbor_uint(&mut att, 5, 0);
+    cbor_uint(&mut att, 3, 8);
+    att.extend_from_slice(b"authData");
+    cbor_uint(&mut att, 2, auth_data.len() as u64);
+    att.extend_from_slice(&auth_data);
+
+    URL_SAFE_NO_PAD.encode(att)
+}
+
+fn build_test_assertion(
+    rp_id: &str,
+    flags: u8,
+    sign_count: u32,
+    challenge: &str,
+    origin: &str,
+    signing_key: &p256::ecdsa::SigningKey,
+) -> (String, String, String) {
+    use p256::ecdsa::signature::Signer;
+
+    let client_data_json = json!({
+        "type": "webauthn.get",
+        "challenge": challenge,
+        "origin": origin,
+    })
+    .to_string();
+    let client_data_bytes = client_data_json.into_bytes();
+
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    auth_data.push(flags);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(&Sha256::digest(&client_data_bytes));
+    let sig: p256::ecdsa::DerSignature = signing_key.sign(&signed);
+
+    (
+        URL_SAFE_NO_PAD.encode(&client_data_bytes),
+        URL_SAFE_NO_PAD.encode(&auth_data),
+        URL_SAFE_NO_PAD.encode(sig.as_bytes()),
+    )
+}
+
+async fn fetch_login_challenge(router: &axum::Router, host: &str) -> String {
+    let (status, headers, body) = send_json(
+        router,
+        Method::POST,
+        host,
+        "/api/auth/passkey/login/options",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string()
+}
+
+#[tokio::test]
+async fn passkey_register_login_round_trip_and_security_rejections() {
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let assets = Arc::new(InMemoryAssets::new());
+    let state = Arc::new(InMemoryState::new());
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+    let origin = format!("https://{root_host}");
+
+    let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+    let service = Twenty::new(config, assets, state, clock)
+        .expect("service")
+        .with_admins(vec![Email::try_from(ADMIN_EMAIL).expect("admin email")])
+        .with_static_token(SecretString::new(ADMIN_TOKEN).expect("token"), ADMIN_EMAIL);
+    let router = build_router(Arc::new(service), HttpOptions::new());
+
+    // Add a regular member so we can also test removed-member fail-closed behavior.
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/admin/members",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "email": MEMBER_EMAIL, "role": "member", "scopes": ["*"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let member_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_cookie(
+            &secret,
+            &Email::try_from(MEMBER_EMAIL).expect("member email"),
+            now.load(Ordering::Relaxed) + 3600,
+        )
+        .expect("cookie")
+    );
+
+    // Before enrollment: /api/me reports mfa_enrolled = false.
+    let (status, _, body) = send_json(
+        &router,
+        Method::GET,
+        root_host,
+        "/api/me",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let me: JsonValue = serde_json::from_slice(&body).expect("me");
+    assert_eq!(
+        me.get("mfa_enrolled").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Request registration options for admin.
+    let (status, headers, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/options",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let reg_opts: JsonValue = serde_json::from_slice(&body).expect("reg opts");
+    let reg_challenge = reg_opts
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    assert_eq!(
+        reg_opts
+            .pointer("/authenticatorSelection/userVerification")
+            .and_then(JsonValue::as_str),
+        Some("required")
+    );
+    assert_eq!(
+        reg_opts
+            .pointer("/authenticatorSelection/residentKey")
+            .and_then(JsonValue::as_str),
+        Some("required")
+    );
+    assert_eq!(
+        reg_opts.pointer("/rp/id").and_then(JsonValue::as_str),
+        Some(base_domain)
+    );
+
+    let admin_key = p256::ecdsa::SigningKey::from_slice(&[0x11; 32]).expect("key");
+    let admin_cred_id = b"admin-touch-id-credential-01";
+    let admin_cred_b64 = URL_SAFE_NO_PAD.encode(admin_cred_id);
+
+    // Registration missing UV flag (0x41 = UP|AT, no UV) must be REJECTED (burns challenge).
+    let client_data_create = URL_SAFE_NO_PAD.encode(
+        json!({
+            "type": "webauthn.create",
+            "challenge": reg_challenge,
+            "origin": origin,
+        })
+        .to_string(),
+    );
+    let no_uv_att = build_test_attestation(base_domain, 0x41, 0, admin_cred_id, &admin_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(ADMIN_TOKEN),
+        Some(json!({
+            "id": admin_cred_b64,
+            "type": "public-key",
+            "label": "MacBook Touch ID",
+            "response": {
+                "clientDataJSON": client_data_create,
+                "attestationObject": no_uv_att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Get fresh registration challenge and register validly (flags = 0x45 = UP|UV|AT).
+    let (_, _, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/options",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    let reg_challenge2 = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    let client_data_create2 = URL_SAFE_NO_PAD.encode(
+        json!({
+            "type": "webauthn.create",
+            "challenge": reg_challenge2,
+            "origin": origin,
+        })
+        .to_string(),
+    );
+    let valid_att = build_test_attestation(base_domain, 0x45, 0, admin_cred_id, &admin_key);
+    let (status, headers, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(ADMIN_TOKEN),
+        Some(json!({
+            "id": admin_cred_b64,
+            "rawId": admin_cred_b64,
+            "type": "public-key",
+            "label": "MacBook Touch ID",
+            "response": {
+                "clientDataJSON": client_data_create2,
+                "attestationObject": valid_att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let reg_resp: JsonValue = serde_json::from_slice(&body).expect("reg resp");
+    assert_eq!(reg_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    // Replaying the same registration challenge must fail.
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(ADMIN_TOKEN),
+        Some(json!({
+            "id": admin_cred_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": client_data_create2,
+                "attestationObject": valid_att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Duplicate credential_id with a fresh challenge must be rejected.
+    let (_, _, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/options",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    let dup_challenge = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    let dup_client_data = URL_SAFE_NO_PAD.encode(
+        json!({
+            "type": "webauthn.create",
+            "challenge": dup_challenge,
+            "origin": origin,
+        })
+        .to_string(),
+    );
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(ADMIN_TOKEN),
+        Some(json!({
+            "id": admin_cred_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": dup_client_data,
+                "attestationObject": valid_att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // /api/me now reports mfa_enrolled = true, and GET /api/auth/passkeys never leaks pubkey material.
+    let (status, _, body) = send_json(
+        &router,
+        Method::GET,
+        root_host,
+        "/api/me",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let me: JsonValue = serde_json::from_slice(&body).expect("me");
+    assert_eq!(
+        me.get("mfa_enrolled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (status, headers, body) = send_json(
+        &router,
+        Method::GET,
+        root_host,
+        "/api/auth/passkeys",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body_text = String::from_utf8(body.clone()).expect("utf8");
+    assert!(!body_text.contains("pubkey"));
+    let list_resp: JsonValue = serde_json::from_slice(&body).expect("list");
+    assert_eq!(
+        list_resp.get("mfa_enrolled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        list_resp
+            .get("passkeys")
+            .and_then(JsonValue::as_array)
+            .expect("passkeys")
+            .len(),
+        1
+    );
+
+    // 1. Valid login with sign_count = 5 sets Domain=.example.com cookie + host clear cookie.
+    let login_ch1 = fetch_login_challenge(&router, root_host).await;
+    let (cd1, ad1, sig1) =
+        build_test_assertion(base_domain, 0x05, 5, &login_ch1, &origin, &admin_key);
+    let (status, headers, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": cd1,
+                "authenticatorData": ad1,
+                "signature": sig1,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let login_json: JsonValue = serde_json::from_slice(&body).expect("login json");
+    assert_eq!(
+        login_json.get("ok").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        login_json.get("email").and_then(JsonValue::as_str),
+        Some(ADMIN_EMAIL)
+    );
+    assert_eq!(
+        login_json.get("is_admin").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let set_cookies: Vec<String> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().expect("cookie").to_string())
+        .collect();
+    assert_eq!(set_cookies.len(), 2);
+    let domain_cookie = set_cookies
+        .iter()
+        .find(|c| c.contains("; Domain=.example.com") && c.contains("; Secure"))
+        .expect("domain cookie");
+    let cookie_kv = domain_cookie.split(';').next().expect("kv");
+
+    // Session cookie from passkey login authenticates /api/me.
+    let (status, _, _) = send_json(
+        &router,
+        Method::GET,
+        root_host,
+        "/api/me",
+        Some(cookie_kv),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Replaying login_ch1 must be REJECTED.
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": cd1,
+                "authenticatorData": ad1,
+                "signature": sig1,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 3. Missing UV flag on login (flags = 0x01) must be REJECTED.
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion(base_domain, 0x01, 6, &ch, &origin, &admin_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 4. Wrong origin must be REJECTED.
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion(
+        base_domain,
+        0x05,
+        6,
+        &ch,
+        "https://evil.example.com",
+        &admin_key,
+    );
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 5. Wrong rpIdHash must be REJECTED.
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion("evil.com", 0x05, 6, &ch, &origin, &admin_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 6. Tampered signature must be REJECTED.
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion(base_domain, 0x05, 6, &ch, &origin, &admin_key);
+    let mut bad_sig_bytes = URL_SAFE_NO_PAD.decode(&sig).expect("sig");
+    if let Some(last) = bad_sig_bytes.last_mut() {
+        *last ^= 0x01;
+    }
+    let bad_sig = URL_SAFE_NO_PAD.encode(bad_sig_bytes);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": admin_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": bad_sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 7. Regressed sign_count (5 <= 5 and 4 <= 5) must be REJECTED.
+    for regressed in [5_u32, 4_u32] {
+        let ch = fetch_login_challenge(&router, root_host).await;
+        let (cd, ad, sig) =
+            build_test_assertion(base_domain, 0x05, regressed, &ch, &origin, &admin_key);
+        let (status, _, _) = send_json(
+            &router,
+            Method::POST,
+            root_host,
+            "/api/auth/passkey/login/verify",
+            None,
+            Some(json!({
+                "id": admin_cred_b64,
+                "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // 8. Member enrolls passkey, then admin removes member -> passkey login MUST fail closed (403).
+    let (_, _, body) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/options",
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    let m_ch = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    let member_key = p256::ecdsa::SigningKey::from_slice(&[0x22; 32]).expect("key");
+    let member_cred_id = b"member-passkey-01";
+    let member_cred_b64 = URL_SAFE_NO_PAD.encode(member_cred_id);
+    let member_client_data = URL_SAFE_NO_PAD.encode(
+        json!({ "type": "webauthn.create", "challenge": m_ch, "origin": origin }).to_string(),
+    );
+    let m_att = build_test_attestation(base_domain, 0x45, 0, member_cred_id, &member_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(&member_cookie),
+        Some(json!({
+            "id": member_cred_b64,
+            "response": { "clientDataJSON": member_client_data, "attestationObject": m_att }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Member cannot delete admin's passkey.
+    let (status, _, body) = send_json(
+        &router,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{admin_cred_b64}"),
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Admin removes member.
+    let (status, _, _) = send_json(
+        &router,
+        Method::DELETE,
+        root_host,
+        &format!("/api/admin/members/{MEMBER_EMAIL}"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Removed member's valid passkey assertion MUST be rejected with 403 Forbidden!
+    let ch = fetch_login_challenge(&router, root_host).await;
+    let (cd, ad, sig) = build_test_assertion(base_domain, 0x05, 1, &ch, &origin, &member_key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/login/verify",
+        None,
+        Some(json!({
+            "id": member_cred_b64,
+            "response": { "clientDataJSON": cd, "authenticatorData": ad, "signature": sig }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Admin deletes own passkey -> /api/me returns mfa_enrolled = false again.
+    let (status, headers, body) = send_json(
+        &router,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{admin_cred_b64}"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let (_, _, body) = send_json(
+        &router,
+        Method::GET,
+        root_host,
+        "/api/me",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("mfa_enrolled")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+}

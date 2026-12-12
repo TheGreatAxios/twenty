@@ -15,9 +15,10 @@ use serde_json::{json, Value as JsonValue};
 
 use crate::auth::{
     format_clear_host_session_cookie, format_session_cookie, MagicLinkConfig, MailSender,
+    DEFAULT_SESSION_TTL_SECS,
 };
 use crate::crypto::{sign_oauth_csrf, verify_oauth_csrf, OAuthCsrfContext};
-use crate::service::Twenty;
+use crate::service::{PasskeyLoginVerifyInput, PasskeyRegisterVerifyInput, Twenty};
 use crate::types::{Error, PublishRequest, ServeResponse, SignedQuery, DEFAULT_MAX_UPLOAD_BYTES};
 use crate::validate::{AssetPath, Email, Slug};
 
@@ -277,6 +278,49 @@ struct OAuthTokenRequest {
     client_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PasskeyRegisterResponsePayload {
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "attestationObject", default)]
+    attestation_object: Option<String>,
+    #[serde(rename = "authenticatorData", default)]
+    authenticator_data: Option<String>,
+    #[serde(rename = "publicKey", default)]
+    public_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasskeyRegisterVerifyBody {
+    id: String,
+    #[serde(rename = "rawId", default)]
+    raw_id: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    response: PasskeyRegisterResponsePayload,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasskeyLoginResponsePayload {
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "authenticatorData")]
+    authenticator_data: String,
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasskeyLoginVerifyBody {
+    id: String,
+    #[serde(rename = "rawId", default)]
+    raw_id: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    response: PasskeyLoginResponsePayload,
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
@@ -336,6 +380,27 @@ pub fn build_router(service: Arc<Twenty>, opts: HttpOptions) -> Router {
         .route("/api/docs/{slug}/sign", post(handle_sign_doc))
         .route("/api/auth/magic-link", post(handle_magic_link))
         .route("/api/auth/verify", get(handle_magic_verify))
+        .route("/api/auth/passkeys", get(handle_list_passkeys))
+        .route(
+            "/api/auth/passkeys/{credential_id}",
+            delete(handle_delete_passkey),
+        )
+        .route(
+            "/api/auth/passkey/register/options",
+            post(handle_passkey_register_options),
+        )
+        .route(
+            "/api/auth/passkey/register/verify",
+            post(handle_passkey_register_verify),
+        )
+        .route(
+            "/api/auth/passkey/login/options",
+            post(handle_passkey_login_options),
+        )
+        .route(
+            "/api/auth/passkey/login/verify",
+            post(handle_passkey_login_verify),
+        )
         .route(
             "/api/oauth/authorize",
             get(handle_oauth_authorize_get).post(handle_oauth_authorize_post),
@@ -494,6 +559,38 @@ async fn handle_magic_link(
     Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))))
 }
 
+fn append_session_cookies(
+    headers: &mut HeaderMap,
+    base_domain: &str,
+    session_val: &str,
+    session_ttl_secs: i64,
+) -> Result<(), Error> {
+    let is_local = is_localhost(base_domain);
+    let secure = !is_local;
+    let cookie_domain = if is_local {
+        None
+    } else {
+        Some(normalize_host(base_domain))
+    };
+    let cookie = format_session_cookie(
+        session_val,
+        session_ttl_secs,
+        secure,
+        cookie_domain.as_deref(),
+    );
+    let cookie_val = HeaderValue::from_str(&cookie)
+        .map_err(|_| Error::InvalidConfig("invalid session cookie header".to_string()))?;
+    headers.append(header::SET_COOKIE, cookie_val);
+
+    if cookie_domain.is_some() {
+        let clear_host = format_clear_host_session_cookie(secure);
+        let clear_val = HeaderValue::from_str(&clear_host)
+            .map_err(|_| Error::InvalidConfig("invalid clear cookie header".to_string()))?;
+        headers.append(header::SET_COOKIE, clear_val);
+    }
+    Ok(())
+}
+
 async fn handle_magic_verify(
     State(state): State<AppState>,
     uri: Uri,
@@ -506,22 +603,6 @@ async fn handle_magic_verify(
     };
     let (_principal, session_val) =
         run_compat(state.service().verify_magic_link(&query.token, config)).await?;
-    let base_domain = state.base_domain();
-    let is_local = is_localhost(base_domain);
-    let secure = !is_local;
-    let cookie_domain = if is_local {
-        None
-    } else {
-        Some(normalize_host(base_domain))
-    };
-    let cookie = format_session_cookie(
-        &session_val,
-        config.session_ttl_secs,
-        secure,
-        cookie_domain.as_deref(),
-    );
-    let cookie_val = HeaderValue::from_str(&cookie)
-        .map_err(|_| Error::InvalidConfig("invalid session cookie header".to_string()))?;
 
     let redirect = query
         .next
@@ -534,7 +615,6 @@ async fn handle_magic_verify(
     let mut resp = (
         StatusCode::FOUND,
         [
-            (header::SET_COOKIE, cookie_val),
             (header::LOCATION, location_val),
             (
                 header::CACHE_CONTROL,
@@ -544,12 +624,173 @@ async fn handle_magic_verify(
     )
         .into_response();
 
-    if cookie_domain.is_some() {
-        let clear_host = format_clear_host_session_cookie(secure);
-        let clear_val = HeaderValue::from_str(&clear_host)
-            .map_err(|_| Error::InvalidConfig("invalid clear cookie header".to_string()))?;
-        resp.headers_mut().append(header::SET_COOKIE, clear_val);
-    }
+    append_session_cookies(
+        resp.headers_mut(),
+        state.base_domain(),
+        &session_val,
+        config.session_ttl_secs,
+    )?;
+
+    Ok(resp)
+}
+
+async fn handle_list_passkeys(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    let header_pairs = collect_headers(&headers);
+    let passkeys = run_compat(state.service().list_passkeys(&header_pairs)).await?;
+    let mfa_enrolled = !passkeys.is_empty();
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "passkeys": passkeys,
+            "mfa_enrolled": mfa_enrolled,
+        })),
+    ))
+}
+
+async fn handle_delete_passkey(
+    State(state): State<AppState>,
+    uri: Uri,
+    Path(credential_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+    let header_pairs = collect_headers(&headers);
+    let deleted = run_compat(
+        state
+            .service()
+            .delete_passkey(&header_pairs, &credential_id),
+    )
+    .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "deleted": deleted,
+            "credential_id": credential_id,
+        })),
+    ))
+}
+
+async fn handle_passkey_register_options(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+    let header_pairs = collect_headers(&headers);
+    let options = run_compat(state.service().passkey_register_options(&header_pairs)).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(options),
+    ))
+}
+
+async fn handle_passkey_register_verify(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    payload: Result<Json<PasskeyRegisterVerifyBody>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+    let Json(body) =
+        payload.map_err(|rej| ApiError::from_json_rejection(&rej, state.opts.max_body_bytes))?;
+    let header_pairs = collect_headers(&headers);
+    let summary = run_compat(state.service().passkey_register_verify(
+        &header_pairs,
+        PasskeyRegisterVerifyInput {
+            id: &body.id,
+            raw_id: body.raw_id.as_deref(),
+            kind: body.kind.as_deref(),
+            client_data_json: &body.response.client_data_json,
+            attestation_object: body.response.attestation_object.as_deref(),
+            authenticator_data: body.response.authenticator_data.as_deref(),
+            public_key: body.response.public_key.as_deref(),
+            label: body.label.as_deref(),
+        },
+    ))
+    .await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "credential_id": summary.credential_id,
+            "label": summary.label,
+            "created_at": summary.created_at,
+        })),
+    ))
+}
+
+async fn handle_passkey_login_options(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+    let options = run_compat(state.service().passkey_login_options()).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(options),
+    ))
+}
+
+async fn handle_passkey_login_verify(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    payload: Result<Json<PasskeyLoginVerifyBody>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+    let Json(body) =
+        payload.map_err(|rej| ApiError::from_json_rejection(&rej, state.opts.max_body_bytes))?;
+    let session_ttl_secs = state
+        .opts
+        .magic_link
+        .as_ref()
+        .map_or(DEFAULT_SESSION_TTL_SECS, |cfg| cfg.session_ttl_secs);
+    let (email, is_admin, session_val) = run_compat(state.service().passkey_login_verify(
+        PasskeyLoginVerifyInput {
+            id: &body.id,
+            raw_id: body.raw_id.as_deref(),
+            kind: body.kind.as_deref(),
+            client_data_json: &body.response.client_data_json,
+            authenticator_data: &body.response.authenticator_data,
+            signature: &body.response.signature,
+        },
+        session_ttl_secs,
+    ))
+    .await?;
+
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "email": email,
+            "is_admin": is_admin,
+        })),
+    )
+        .into_response();
+
+    append_session_cookies(
+        resp.headers_mut(),
+        state.base_domain(),
+        &session_val,
+        session_ttl_secs,
+    )?;
 
     Ok(resp)
 }

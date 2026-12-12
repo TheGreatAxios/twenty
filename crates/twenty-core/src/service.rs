@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde_json::Value as JsonValue;
+use serde_json::{json, Value as JsonValue};
 
 use crate::auth::{
     extract_bearer, extract_session_cookie, sign_magic_link_token, sign_session_cookie,
@@ -15,12 +15,17 @@ use crate::db::{
     composite_key, parse_db_policy, validate_identifier, validate_value_size, CollectionItem,
     CollectionMode, DbPolicy,
 };
+use crate::passkey::{
+    decode_and_verify_client_data, derive_user_handle, generate_challenge, validate_label,
+    verify_login_assertion, verify_registration_attestation, PasskeySummary, PURPOSE_LOGIN,
+    PURPOSE_REGISTER, WEBAUTHN_CHALLENGE_TTL_SECS,
+};
 use crate::security_headers::{build_security_headers, validate_security_headers_policy};
 use crate::traits::{ClockFn, DynAssetStore, DynStateStore};
 use crate::types::{
-    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, Principal,
-    PrincipalInfo, PublishRequest, PublishResponse, ServeResponse, ServiceConfig,
-    SignedLinkResponse, SignedQuery, TokenRecord, Visibility,
+    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, PasskeyRecord,
+    Principal, PrincipalInfo, PublishRequest, PublishResponse, ServeResponse, ServiceConfig,
+    SignedLinkResponse, SignedQuery, TokenRecord, Visibility, WebAuthnChallenge,
 };
 use crate::validate::{
     validate_base_domain, validate_content_type, validate_slug, AssetPath, BlobKey, Email,
@@ -51,6 +56,28 @@ fn validate_token_scopes(scopes: &[String]) -> Result<Vec<String>, Error> {
         }
     }
     Ok(validated)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PasskeyRegisterVerifyInput<'a> {
+    pub id: &'a str,
+    pub raw_id: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub client_data_json: &'a str,
+    pub attestation_object: Option<&'a str>,
+    pub authenticator_data: Option<&'a str>,
+    pub public_key: Option<&'a str>,
+    pub label: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PasskeyLoginVerifyInput<'a> {
+    pub id: &'a str,
+    pub raw_id: Option<&'a str>,
+    pub kind: Option<&'a str>,
+    pub client_data_json: &'a str,
+    pub authenticator_data: &'a str,
+    pub signature: &'a str,
 }
 
 pub struct Twenty {
@@ -489,10 +516,16 @@ impl Twenty {
         let principal = self.require_principal(headers, "read session").await?;
         let is_admin = self.is_admin_principal(&principal);
         let scopes = self.resolve_scopes_for_principal(&principal).await?;
+        let mfa_enrolled = !self
+            .state
+            .list_passkeys_for_email(&principal.id)
+            .await?
+            .is_empty();
         Ok(PrincipalInfo {
             principal: principal.id,
             is_admin,
             scopes,
+            mfa_enrolled,
         })
     }
 
@@ -765,6 +798,287 @@ impl Twenty {
             .ok_or_else(|| Error::InvalidConfig("session expiration overflow".to_string()))?;
         let session = sign_session_cookie(&config.signing_secret, &email, exp)?;
         Ok((Principal::new(email), session))
+    }
+
+    pub async fn list_passkeys(
+        &self,
+        headers: &[(String, String)],
+    ) -> Result<Vec<PasskeySummary>, Error> {
+        let principal = self.require_principal(headers, "list passkeys").await?;
+        let records = self.state.list_passkeys_for_email(&principal.id).await?;
+        Ok(records
+            .into_iter()
+            .map(|r| PasskeySummary {
+                credential_id: r.credential_id,
+                label: r.label,
+                created_at: r.created_at,
+            })
+            .collect())
+    }
+
+    pub async fn delete_passkey(
+        &self,
+        headers: &[(String, String)],
+        credential_id: &str,
+    ) -> Result<bool, Error> {
+        let principal = self.require_principal(headers, "delete passkey").await?;
+        let trimmed = credential_id.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidInput(
+                "credential_id must not be empty".to_string(),
+            ));
+        }
+        self.state
+            .delete_passkey_for_email(trimmed, &principal.id)
+            .await
+    }
+
+    pub async fn passkey_register_options(
+        &self,
+        headers: &[(String, String)],
+    ) -> Result<JsonValue, Error> {
+        let principal = self.require_principal(headers, "register passkey").await?;
+        let email = Email::try_from(principal.id.as_str()).map_err(|_| {
+            Error::Forbidden("passkey registration requires an email-backed account".to_string())
+        })?;
+        if !self.is_email_allowed(&email).await? {
+            return Err(Error::Forbidden("account is not authorized".to_string()));
+        }
+
+        let now = self.now_unix();
+        let expires_at = now
+            .checked_add(WEBAUTHN_CHALLENGE_TTL_SECS)
+            .ok_or_else(|| Error::InvalidConfig("challenge expiration overflow".to_string()))?;
+        let challenge = generate_challenge()?;
+        let challenge_record = WebAuthnChallenge {
+            challenge: challenge.clone(),
+            email: Some(email.as_str().to_string()),
+            purpose: PURPOSE_REGISTER.to_string(),
+            expires_at,
+        };
+        self.state
+            .put_webauthn_challenge(&challenge_record, now)
+            .await?;
+
+        let existing = self.state.list_passkeys_for_email(email.as_str()).await?;
+        let exclude_credentials: Vec<JsonValue> = existing
+            .into_iter()
+            .map(|pk| {
+                json!({
+                    "type": "public-key",
+                    "id": pk.credential_id,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "challenge": challenge,
+            "rp": {
+                "id": self.config.base_domain,
+                "name": "Twenty",
+            },
+            "user": {
+                "id": derive_user_handle(email.as_str()),
+                "name": email.as_str(),
+                "displayName": email.as_str(),
+            },
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": -7 }
+            ],
+            "timeout": WEBAUTHN_CHALLENGE_TTL_SECS * 1000,
+            "attestation": "none",
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": true,
+                "userVerification": "required",
+            },
+            "excludeCredentials": exclude_credentials,
+        }))
+    }
+
+    pub async fn passkey_register_verify(
+        &self,
+        headers: &[(String, String)],
+        input: PasskeyRegisterVerifyInput<'_>,
+    ) -> Result<PasskeySummary, Error> {
+        let principal = self.require_principal(headers, "register passkey").await?;
+        let email = Email::try_from(principal.id.as_str()).map_err(|_| {
+            Error::Forbidden("passkey registration requires an email-backed account".to_string())
+        })?;
+        if !self.is_email_allowed(&email).await? {
+            return Err(Error::Forbidden("account is not authorized".to_string()));
+        }
+        if input.kind.is_some_and(|k| k != "public-key") {
+            return Err(Error::InvalidInput(
+                "credential type must be 'public-key'".to_string(),
+            ));
+        }
+
+        let label = validate_label(input.label)?;
+        let (_client_data_bytes, challenge) = decode_and_verify_client_data(
+            input.client_data_json,
+            "webauthn.create",
+            self.config.effective_root_host(),
+        )?;
+
+        let now = self.now_unix();
+        let Some(stored_challenge) = self
+            .state
+            .consume_webauthn_challenge(&challenge, PURPOSE_REGISTER, now)
+            .await?
+        else {
+            return Err(Error::Unauthorized(
+                "invalid or expired registration challenge".to_string(),
+            ));
+        };
+
+        if !stored_challenge
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(email.as_str()))
+        {
+            return Err(Error::Forbidden(
+                "registration challenge does not belong to authenticated user".to_string(),
+            ));
+        }
+
+        let verified = verify_registration_attestation(
+            &self.config.base_domain,
+            input.id,
+            input.raw_id,
+            input.attestation_object,
+            input.authenticator_data,
+            input.public_key,
+        )?;
+
+        let record = PasskeyRecord {
+            credential_id: verified.credential_id.clone(),
+            email: email.as_str().to_string(),
+            pubkey_sec1_b64: verified.pubkey_sec1_b64,
+            sign_count: verified.sign_count,
+            label: label.clone(),
+            created_at: now,
+        };
+        let inserted = self.state.create_passkey(&record).await?;
+        if !inserted {
+            return Err(Error::InvalidInput(
+                "passkey credential is already registered".to_string(),
+            ));
+        }
+
+        Ok(PasskeySummary {
+            credential_id: verified.credential_id,
+            label,
+            created_at: now,
+        })
+    }
+
+    pub async fn passkey_login_options(&self) -> Result<JsonValue, Error> {
+        let now = self.now_unix();
+        let expires_at = now
+            .checked_add(WEBAUTHN_CHALLENGE_TTL_SECS)
+            .ok_or_else(|| Error::InvalidConfig("challenge expiration overflow".to_string()))?;
+        let challenge = generate_challenge()?;
+        let challenge_record = WebAuthnChallenge {
+            challenge: challenge.clone(),
+            email: None,
+            purpose: PURPOSE_LOGIN.to_string(),
+            expires_at,
+        };
+        self.state
+            .put_webauthn_challenge(&challenge_record, now)
+            .await?;
+
+        Ok(json!({
+            "challenge": challenge,
+            "rpId": self.config.base_domain,
+            "timeout": WEBAUTHN_CHALLENGE_TTL_SECS * 1000,
+            "userVerification": "required",
+            "allowCredentials": [],
+        }))
+    }
+
+    pub async fn passkey_login_verify(
+        &self,
+        input: PasskeyLoginVerifyInput<'_>,
+        session_ttl_secs: i64,
+    ) -> Result<(Email, bool, String), Error> {
+        if input.id.is_empty() {
+            return Err(Error::InvalidInput(
+                "credential id must not be empty".to_string(),
+            ));
+        }
+        if input.kind.is_some_and(|k| k != "public-key") {
+            return Err(Error::InvalidInput(
+                "credential type must be 'public-key'".to_string(),
+            ));
+        }
+        if let Some(raw) = input.raw_id {
+            if raw != input.id {
+                return Err(Error::InvalidInput(
+                    "credential rawId does not match id".to_string(),
+                ));
+            }
+        }
+
+        let (client_data_bytes, challenge) = decode_and_verify_client_data(
+            input.client_data_json,
+            "webauthn.get",
+            self.config.effective_root_host(),
+        )?;
+
+        let now = self.now_unix();
+        let Some(_stored_challenge) = self
+            .state
+            .consume_webauthn_challenge(&challenge, PURPOSE_LOGIN, now)
+            .await?
+        else {
+            return Err(Error::Unauthorized(
+                "invalid or expired login challenge".to_string(),
+            ));
+        };
+
+        let Some(record) = self.state.get_passkey(input.id).await? else {
+            return Err(Error::Unauthorized(
+                "unknown passkey credential".to_string(),
+            ));
+        };
+
+        let incoming_sign_count = verify_login_assertion(
+            &self.config.base_domain,
+            &client_data_bytes,
+            input.authenticator_data,
+            input.signature,
+            &record.pubkey_sec1_b64,
+            record.sign_count,
+        )?;
+
+        if incoming_sign_count > 0 {
+            let updated = self
+                .state
+                .update_passkey_sign_count(&record.credential_id, incoming_sign_count)
+                .await?;
+            if !updated {
+                return Err(Error::Unauthorized(
+                    "passkey sign_count regression detected".to_string(),
+                ));
+            }
+        }
+
+        let email = Email::try_from(record.email.as_str())
+            .map_err(|_| Error::Forbidden("passkey account is invalid".to_string()))?;
+        if !self.is_email_allowed(&email).await? {
+            return Err(Error::Forbidden(
+                "account is no longer authorized".to_string(),
+            ));
+        }
+
+        let is_admin = self.is_admin_email(&email);
+        let exp = now
+            .checked_add(session_ttl_secs)
+            .ok_or_else(|| Error::InvalidConfig("session expiration overflow".to_string()))?;
+        let session = sign_session_cookie(&self.config.signing_secret, &email, exp)?;
+        Ok((email, is_admin, session))
     }
 
     pub async fn oauth_create_code(

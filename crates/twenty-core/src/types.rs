@@ -57,6 +57,26 @@ pub struct PrincipalInfo {
     pub principal: String,
     pub is_admin: bool,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub mfa_enrolled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyRecord {
+    pub credential_id: String,
+    pub email: String,
+    pub pubkey_sec1_b64: String,
+    pub sign_count: u32,
+    pub label: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnChallenge {
+    pub challenge: String,
+    pub email: Option<String>,
+    pub purpose: String,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

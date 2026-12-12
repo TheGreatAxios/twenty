@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use crate::types::{Artifact, Error, MemberRecord, OAuthCodeRecord, TokenRecord};
+use crate::types::{
+    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+};
 use crate::validate::{BlobKey, Email, Slug};
 
 /// Static byte storage for published artifact files (R2 in production, in-memory in tests).
@@ -47,6 +49,32 @@ pub trait StateStore {
         code_hash: &str,
         now_unix: i64,
     ) -> Result<Option<OAuthCodeRecord>, Error>;
+
+    async fn put_webauthn_challenge(
+        &self,
+        challenge: &WebAuthnChallenge,
+        now_unix: i64,
+    ) -> Result<(), Error>;
+    async fn consume_webauthn_challenge(
+        &self,
+        challenge: &str,
+        expected_purpose: &str,
+        now_unix: i64,
+    ) -> Result<Option<WebAuthnChallenge>, Error>;
+
+    async fn create_passkey(&self, record: &PasskeyRecord) -> Result<bool, Error>;
+    async fn get_passkey(&self, credential_id: &str) -> Result<Option<PasskeyRecord>, Error>;
+    async fn list_passkeys_for_email(&self, email: &str) -> Result<Vec<PasskeyRecord>, Error>;
+    async fn update_passkey_sign_count(
+        &self,
+        credential_id: &str,
+        sign_count: u32,
+    ) -> Result<bool, Error>;
+    async fn delete_passkey_for_email(
+        &self,
+        credential_id: &str,
+        email: &str,
+    ) -> Result<bool, Error>;
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;

@@ -3,7 +3,9 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use twenty_core::{Artifact, Email, MemberRecord, OAuthCodeRecord, TokenRecord};
+use twenty_core::{
+    Artifact, Email, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+};
 use worker::{
     durable_object, Date, DurableObject, Env, Method, Request, Response, Result, SqlStorageValue,
     State,
@@ -91,6 +93,73 @@ struct AuthRevokePrincipalTokensRequest {
 struct AuthConsumeOAuthCodeRequest {
     code_hash: String,
     now_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthPutWebAuthnChallengeRequest {
+    challenge: WebAuthnChallenge,
+    now_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthConsumeWebAuthnChallengeRequest {
+    challenge: String,
+    expected_purpose: String,
+    now_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthUpdatePasskeySignCountRequest {
+    credential_id: String,
+    sign_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlPasskeyRow {
+    credential_id: String,
+    email: String,
+    pubkey_sec1_b64: String,
+    sign_count: i64,
+    label: String,
+    created_at: i64,
+}
+
+impl SqlPasskeyRow {
+    fn into_record(self) -> Result<PasskeyRecord> {
+        let sign_count = u32::try_from(self.sign_count).map_err(|_| {
+            worker::Error::RustError("corrupt passkey sign_count out of u32 range".to_string())
+        })?;
+        Ok(PasskeyRecord {
+            credential_id: self.credential_id,
+            email: self.email,
+            pubkey_sec1_b64: self.pubkey_sec1_b64,
+            sign_count,
+            label: self.label,
+            created_at: self.created_at,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlWebAuthnChallengeRow {
+    challenge: String,
+    email: Option<String>,
+    purpose: String,
+    expires_at: i64,
+}
+
+impl SqlWebAuthnChallengeRow {
+    fn into_record(self) -> WebAuthnChallenge {
+        WebAuthnChallenge {
+            challenge: self.challenge,
+            email: self.email,
+            purpose: self.purpose,
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +331,21 @@ impl DurableObject for ArtifactDO {
             (Method::Post, "/auth/oauth/consume") => {
                 self.handle_auth_consume_oauth_code(&mut req).await
             }
+            (Method::Post, "/auth/webauthn/challenges/put") => {
+                self.handle_auth_put_webauthn_challenge(&mut req).await
+            }
+            (Method::Post, "/auth/webauthn/challenges/consume") => {
+                self.handle_auth_consume_webauthn_challenge(&mut req).await
+            }
+            (Method::Post, "/auth/passkeys/create") => {
+                self.handle_auth_create_passkey(&mut req).await
+            }
+            (Method::Get, "/auth/passkeys/get") => self.handle_auth_get_passkey(&req),
+            (Method::Get, "/auth/passkeys/list") => self.handle_auth_list_passkeys(&req),
+            (Method::Post, "/auth/passkeys/sign-count") => {
+                self.handle_auth_update_passkey_sign_count(&mut req).await
+            }
+            (Method::Delete, "/auth/passkeys/delete") => self.handle_auth_delete_passkey(&req),
             _ => Response::error("not found", 404),
         }
     }
@@ -346,6 +430,30 @@ impl ArtifactDO {
                 None,
             )?;
         }
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS passkeys (
+                credential_id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                pubkey_sec1_b64 TEXT NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS idx_passkeys_email ON passkeys(lower(email))",
+            None,
+        )?;
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS webauthn_challenges (
+                challenge TEXT PRIMARY KEY,
+                email TEXT,
+                purpose TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            )",
+            None,
+        )?;
         Ok(())
     }
 
@@ -820,6 +928,162 @@ impl ArtifactDO {
             _ => None,
         };
         Response::from_json(&json!({ "record": record }))
+    }
+
+    async fn handle_auth_put_webauthn_challenge(&self, req: &mut Request) -> Result<Response> {
+        let body: AuthPutWebAuthnChallengeRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "DELETE FROM webauthn_challenges WHERE expires_at <= ?",
+            vec![SqlStorageValue::from(body.now_unix)],
+        )?;
+        sql.exec(
+            "INSERT INTO webauthn_challenges (challenge, email, purpose, expires_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(challenge) DO UPDATE SET email = excluded.email, purpose = excluded.purpose, expires_at = excluded.expires_at",
+            vec![
+                SqlStorageValue::from(body.challenge.challenge),
+                SqlStorageValue::from(body.challenge.email),
+                SqlStorageValue::from(body.challenge.purpose),
+                SqlStorageValue::from(body.challenge.expires_at),
+            ],
+        )?;
+        Response::from_json(&json!({ "ok": true }))
+    }
+
+    async fn handle_auth_consume_webauthn_challenge(&self, req: &mut Request) -> Result<Response> {
+        let body: AuthConsumeWebAuthnChallengeRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        // Synchronous SELECT + DELETE with no await between them guarantees atomic single-use burn.
+        let rows: Vec<SqlWebAuthnChallengeRow> = sql
+            .exec(
+                "SELECT challenge, email, purpose, expires_at
+                 FROM webauthn_challenges WHERE challenge = ? LIMIT 1",
+                vec![SqlStorageValue::from(body.challenge.clone())],
+            )?
+            .to_array()?;
+        sql.exec(
+            "DELETE FROM webauthn_challenges WHERE challenge = ?",
+            vec![SqlStorageValue::from(body.challenge)],
+        )?;
+        let record = match rows.into_iter().next() {
+            Some(row) if row.expires_at > body.now_unix && row.purpose == body.expected_purpose => {
+                Some(row.into_record())
+            }
+            _ => None,
+        };
+        Response::from_json(&json!({ "record": record }))
+    }
+
+    async fn handle_auth_create_passkey(&self, req: &mut Request) -> Result<Response> {
+        let record: PasskeyRecord = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let cursor = sql.exec(
+            "INSERT OR IGNORE INTO passkeys (credential_id, email, pubkey_sec1_b64, sign_count, label, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                SqlStorageValue::from(record.credential_id),
+                SqlStorageValue::from(record.email),
+                SqlStorageValue::from(record.pubkey_sec1_b64),
+                SqlStorageValue::from(i64::from(record.sign_count)),
+                SqlStorageValue::from(record.label),
+                SqlStorageValue::from(record.created_at),
+            ],
+        )?;
+        Response::from_json(&json!({ "inserted": cursor.rows_written() > 0 }))
+    }
+
+    fn handle_auth_get_passkey(&self, req: &Request) -> Result<Response> {
+        let Some(credential_id) = query_param(req, "credential_id")? else {
+            return Response::error("missing 'credential_id' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlPasskeyRow> = sql
+            .exec(
+                "SELECT credential_id, email, pubkey_sec1_b64, sign_count, label, created_at
+                 FROM passkeys WHERE credential_id = ? LIMIT 1",
+                vec![SqlStorageValue::from(credential_id)],
+            )?
+            .to_array()?;
+        let record = match rows.into_iter().next() {
+            Some(row) => Some(row.into_record()?),
+            None => None,
+        };
+        Response::from_json(&json!({ "record": record }))
+    }
+
+    fn handle_auth_list_passkeys(&self, req: &Request) -> Result<Response> {
+        let Some(email) = query_param(req, "email")? else {
+            return Response::error("missing 'email' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let rows: Vec<SqlPasskeyRow> = sql
+            .exec(
+                "SELECT credential_id, email, pubkey_sec1_b64, sign_count, label, created_at
+                 FROM passkeys WHERE lower(email) = lower(?)
+                 ORDER BY created_at DESC, credential_id ASC",
+                vec![SqlStorageValue::from(email)],
+            )?
+            .to_array()?;
+        let mut passkeys = Vec::with_capacity(rows.len());
+        for row in rows {
+            passkeys.push(row.into_record()?);
+        }
+        Response::from_json(&json!({ "passkeys": passkeys }))
+    }
+
+    async fn handle_auth_update_passkey_sign_count(&self, req: &mut Request) -> Result<Response> {
+        let body: AuthUpdatePasskeySignCountRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let count_i64 = i64::from(body.sign_count);
+        let cursor = sql.exec(
+            "UPDATE passkeys SET sign_count = ?
+             WHERE credential_id = ? AND (? = 0 OR sign_count < ?)",
+            vec![
+                SqlStorageValue::from(count_i64),
+                SqlStorageValue::from(body.credential_id),
+                SqlStorageValue::from(count_i64),
+                SqlStorageValue::from(count_i64),
+            ],
+        )?;
+        Response::from_json(&json!({ "updated": cursor.rows_written() > 0 }))
+    }
+
+    fn handle_auth_delete_passkey(&self, req: &Request) -> Result<Response> {
+        let Some(credential_id) = query_param(req, "credential_id")? else {
+            return Response::error("missing 'credential_id' query parameter", 400);
+        };
+        let Some(email) = query_param(req, "email")? else {
+            return Response::error("missing 'email' query parameter", 400);
+        };
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let cursor = sql.exec(
+            "DELETE FROM passkeys WHERE credential_id = ? AND lower(email) = lower(?)",
+            vec![
+                SqlStorageValue::from(credential_id),
+                SqlStorageValue::from(email),
+            ],
+        )?;
+        Response::from_json(&json!({ "deleted": cursor.rows_written() > 0 }))
     }
 }
 
