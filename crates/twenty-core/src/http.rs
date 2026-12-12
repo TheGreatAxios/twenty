@@ -382,6 +382,7 @@ pub fn build_router(service: Arc<Twenty>, opts: HttpOptions) -> Router {
         .route("/api/docs/{slug}/sign", post(handle_sign_doc))
         .route("/api/auth/magic-link", post(handle_magic_link))
         .route("/api/auth/verify", get(handle_magic_verify))
+        .route("/api/auth/logout", post(handle_logout))
         .route("/api/auth/passkeys", get(handle_list_passkeys))
         .route(
             "/api/auth/passkeys/{credential_id}",
@@ -645,6 +646,26 @@ async fn handle_magic_verify(
         config.session_ttl_secs,
     )?;
 
+    Ok(resp)
+}
+
+#[allow(clippy::unused_async)]
+async fn handle_logout(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    validate_api_csrf(&headers, &uri)?;
+
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "ok": true })),
+    )
+        .into_response();
+
+    append_session_cookies(resp.headers_mut(), state.base_domain(), "", 0)?;
     Ok(resp)
 }
 
@@ -1229,12 +1250,11 @@ async fn handle_fs_sub_delete(
     let slug = resolve_subdomain_slug(&state, &headers, &uri)?;
     let header_pairs = collect_headers(&headers);
     let signed = query.into_signed_query();
-    run_compat(state.service().fs_sub_delete(
-        &slug,
-        &path,
-        &header_pairs,
-        signed.as_ref(),
-    ))
+    run_compat(
+        state
+            .service()
+            .fs_sub_delete(&slug, &path, &header_pairs, signed.as_ref()),
+    )
     .await?;
     Ok((
         StatusCode::OK,
@@ -2103,5 +2123,77 @@ mod tests {
         assert!(local_cookies.iter().all(|c| {
             c.starts_with("twenty_session=") && !c.contains("Domain=") && !c.contains("; Secure")
         }));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn logout_clears_domain_and_host_session_cookies() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{header, Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::memory::{fixed_clock, InMemoryAssets, InMemoryState};
+        use crate::service::Twenty;
+        use crate::types::ServiceConfig;
+        use crate::validate::SecretString;
+
+        use super::{build_router, HttpOptions};
+
+        async fn logout_response(base_domain: &str, root_host: &str) -> (String, Vec<String>) {
+            let (_now, clock) = fixed_clock(1_700_000_000);
+            let secret =
+                SecretString::new("test-signing-secret-at-least-32-bytes").expect("secret");
+            let config = ServiceConfig::new(base_domain, secret).with_root_host(root_host);
+            let service = Twenty::new(
+                config,
+                Arc::new(InMemoryAssets::new()),
+                Arc::new(InMemoryState::new()),
+                clock,
+            )
+            .expect("service");
+            let app = build_router(Arc::new(service), HttpOptions::new());
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/logout")
+                .header(header::HOST, root_host)
+                .body(Body::empty())
+                .expect("req");
+            let resp = app.oneshot(req).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cache_control = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .expect("cache-control")
+                .to_str()
+                .expect("cache-control str")
+                .to_string();
+            let cookies = resp
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().expect("cookie header").to_string())
+                .collect();
+            (cache_control, cookies)
+        }
+
+        let (prod_cc, prod_cookies) = logout_response("example.com", "portal.example.com").await;
+        assert_eq!(prod_cc, "no-store");
+        assert_eq!(prod_cookies.len(), 2);
+        assert!(prod_cookies.iter().any(|c| {
+            c == "twenty_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure; Domain=.example.com"
+        }));
+        assert!(prod_cookies.iter().any(|c| {
+            c == "twenty_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        }));
+
+        let (local_cc, local_cookies) = logout_response("localhost", "localhost").await;
+        assert_eq!(local_cc, "no-store");
+        assert_eq!(local_cookies.len(), 1);
+        assert_eq!(
+            local_cookies,
+            vec!["twenty_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"]
+        );
     }
 }
