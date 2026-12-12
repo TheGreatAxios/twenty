@@ -15,6 +15,7 @@ use crate::db::{
     composite_key, parse_db_policy, validate_identifier, validate_value_size, CollectionItem,
     CollectionMode, DbPolicy,
 };
+use crate::fs::{fs_blob_key, parse_fs_policy, FsPolicy};
 use crate::passkey::{
     decode_and_verify_client_data, derive_user_handle, generate_challenge, validate_label,
     verify_login_assertion, verify_registration_attestation, PasskeySummary, PURPOSE_LOGIN,
@@ -365,6 +366,9 @@ impl Twenty {
                 "db" => {
                     let _ = parse_db_policy(policy)?;
                 }
+                "fs" => {
+                    let _ = parse_fs_policy(policy)?;
+                }
                 "security-headers" => {
                     validate_security_headers_policy(policy)?;
                 }
@@ -593,6 +597,10 @@ impl Twenty {
 
         self.state.kv_delete_slug(slug.as_str()).await?;
         self.assets.delete_prefix(slug).await?;
+        let fs_keys = self.assets.list_prefix(&format!("_fs/{slug}/")).await?;
+        for key in fs_keys {
+            self.assets.delete(&key).await?;
+        }
         self.state.delete_artifact(slug).await?;
         Ok(())
     }
@@ -1403,5 +1411,101 @@ impl Twenty {
             .authorize_subdomain_db(slug, collection, true, headers, signed_query)
             .await?;
         self.state.kv_delete(slug.as_str(), &full).await
+    }
+
+    async fn authorize_subdomain_fs(
+        &self,
+        slug: &Slug,
+        is_write: bool,
+        headers: &[(String, String)],
+        signed_query: Option<&SignedQuery>,
+    ) -> Result<FsPolicy, Error> {
+        let artifact = self.load_artifact(slug).await?;
+        let principal = self
+            .enforce_visibility(&artifact, headers, signed_query, self.now_unix())
+            .await?;
+        let raw_policy = artifact
+            .grants
+            .get("fs")
+            .ok_or_else(|| Error::Forbidden(format!("fs grant is not enabled for '{slug}'")))?;
+        let policy = parse_fs_policy(raw_policy)?;
+
+        let is_privileged = principal.as_ref().is_some_and(|p| {
+            (p.id == artifact.owner && p.allows_scope(slug.as_str())) || self.is_admin_principal(p)
+        });
+        let allowed = match (policy.mode, is_write) {
+            (CollectionMode::PublicWrite, _) | (CollectionMode::PublicRead, false) => true,
+            (CollectionMode::Private, _) | (CollectionMode::PublicRead, true) => is_privileged,
+        };
+        if !allowed {
+            return Err(Error::Forbidden(
+                "fs grant does not allow this operation".to_string(),
+            ));
+        }
+        Ok(policy)
+    }
+
+    pub async fn fs_sub_put(
+        &self,
+        slug: &Slug,
+        path: &str,
+        (bytes, content_type): (&[u8], &str),
+        headers: &[(String, String)],
+        signed_query: Option<&SignedQuery>,
+    ) -> Result<(), Error> {
+        let key = fs_blob_key(slug, path)?;
+        validate_content_type(content_type)?;
+        let policy = self
+            .authorize_subdomain_fs(slug, true, headers, signed_query)
+            .await?;
+        let max_bytes = policy.max_bytes();
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > max_bytes {
+            return Err(Error::PayloadTooLarge {
+                size,
+                max: max_bytes,
+            });
+        }
+        self.assets.put(&key, bytes, content_type).await
+    }
+
+    pub async fn fs_sub_get(
+        &self,
+        slug: &Slug,
+        path: &str,
+        headers: &[(String, String)],
+        signed_query: Option<&SignedQuery>,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        let key = fs_blob_key(slug, path)?;
+        let _ = self
+            .authorize_subdomain_fs(slug, false, headers, signed_query)
+            .await?;
+        self.assets.get(&key).await
+    }
+
+    pub async fn fs_sub_delete(
+        &self,
+        slug: &Slug,
+        path: &str,
+        headers: &[(String, String)],
+        signed_query: Option<&SignedQuery>,
+    ) -> Result<(), Error> {
+        let key = fs_blob_key(slug, path)?;
+        let _ = self
+            .authorize_subdomain_fs(slug, true, headers, signed_query)
+            .await?;
+        self.assets.delete(&key).await
+    }
+
+    pub async fn fs_admin_get(
+        &self,
+        headers: &[(String, String)],
+        slug: &Slug,
+        path: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, Error> {
+        self.require_db_api_access(headers, slug, "read file")
+            .await?;
+        let key = fs_blob_key(slug, path)?;
+        self.assets.get(&key).await
     }
 }
