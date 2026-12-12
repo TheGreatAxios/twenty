@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod crypto;
 pub mod db;
+pub mod fs;
 pub mod http;
 pub mod memory;
 pub mod passkey;
@@ -25,6 +26,10 @@ pub use crypto::{
     verify_signed_query, OAuthCsrfContext,
 };
 pub use db::{validate_identifier, CollectionItem, CollectionMode};
+pub use fs::{
+    fs_blob_key, parse_fs_policy, validate_fs_path, FsPolicy, DEFAULT_FS_MAX_MB, MAX_FS_MAX_MB,
+    MAX_FS_PATH_LEN,
+};
 pub use http::{
     build_router, extract_normalized_host, normalize_host, parse_protected_prefixes,
     path_matches_protected_prefixes, percent_decode_form, percent_encode, HttpOptions,

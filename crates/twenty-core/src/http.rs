@@ -4,8 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::handler::Handler;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -22,6 +23,7 @@ use crate::service::{PasskeyLoginVerifyInput, PasskeyRegisterVerifyInput, Twenty
 use crate::types::{Error, PublishRequest, ServeResponse, SignedQuery, DEFAULT_MAX_UPLOAD_BYTES};
 use crate::validate::{AssetPath, Email, Slug};
 
+const FS_MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
 const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 const OAUTH_CONSENT_CSS: &str = r#":root { color-scheme: light; }
 * { box-sizing: border-box; }
@@ -414,6 +416,7 @@ pub fn build_router(service: Arc<Twenty>, opts: HttpOptions) -> Router {
             "/api/db/{slug}/{collection}/{key}",
             get(handle_db_api_get).delete(handle_db_api_delete),
         )
+        .route("/api/fs/{slug}/{*path}", get(handle_fs_admin_get))
         .route(
             "/api/admin/members",
             get(handle_admin_list_members).post(handle_admin_add_member),
@@ -434,6 +437,12 @@ pub fn build_router(service: Arc<Twenty>, opts: HttpOptions) -> Router {
         .route(
             "/_db/{collection}/{key}",
             get(handle_db_sub_get).delete(handle_db_sub_delete),
+        )
+        .route(
+            "/_fs/{*path}",
+            get(handle_fs_sub_get)
+                .put(handle_fs_sub_put.layer(DefaultBodyLimit::max(FS_MAX_BODY_BYTES)))
+                .delete(handle_fs_sub_delete),
         )
         .route("/", get(handle_subdomain_index))
         .route("/{*path}", get(handle_subdomain_asset))
@@ -1113,6 +1122,141 @@ async fn handle_db_sub_delete(
         StatusCode::OK,
         Json(json!({ "deleted": deleted, "collection": collection, "key": key })),
     ))
+}
+
+fn build_fs_response(bytes: Vec<u8>, content_type: &str) -> Response {
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        )
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_fs_sub_put(
+    State(state): State<AppState>,
+    uri: Uri,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<OptionalSignedQuery>,
+    payload: Result<Bytes, BytesRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_api_csrf(&headers, &uri)?;
+    let slug = resolve_subdomain_slug(&state, &headers, &uri)?;
+    let bytes = payload.map_err(|rej| {
+        if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            let max = u64::try_from(FS_MAX_BODY_BYTES).unwrap_or(u64::MAX);
+            ApiError::from(Error::PayloadTooLarge {
+                size: max.saturating_add(1),
+                max,
+            })
+        } else {
+            ApiError::from(Error::InvalidInput(format!("invalid request body: {rej}")))
+        }
+    })?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let header_pairs = collect_headers(&headers);
+    let signed = query.into_signed_query();
+    run_compat(state.service().fs_sub_put(
+        &slug,
+        &path,
+        (&bytes, &content_type),
+        &header_pairs,
+        signed.as_ref(),
+    ))
+    .await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "path": path,
+            "content_type": content_type,
+            "size_bytes": bytes.len(),
+        })),
+    ))
+}
+
+async fn handle_fs_sub_get(
+    State(state): State<AppState>,
+    uri: Uri,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<OptionalSignedQuery>,
+) -> Result<Response, ApiError> {
+    let slug = resolve_subdomain_slug(&state, &headers, &uri)?;
+    let header_pairs = collect_headers(&headers);
+    let signed = query.into_signed_query();
+    let Some((bytes, content_type)) = run_compat(state.service().fs_sub_get(
+        &slug,
+        &path,
+        &header_pairs,
+        signed.as_ref(),
+    ))
+    .await?
+    else {
+        return Err(Error::NotFound(format!("file '{path}' not found")).into());
+    };
+    Ok(build_fs_response(bytes, &content_type))
+}
+
+async fn handle_fs_sub_delete(
+    State(state): State<AppState>,
+    uri: Uri,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<OptionalSignedQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_api_csrf(&headers, &uri)?;
+    let slug = resolve_subdomain_slug(&state, &headers, &uri)?;
+    let header_pairs = collect_headers(&headers);
+    let signed = query.into_signed_query();
+    run_compat(state.service().fs_sub_delete(
+        &slug,
+        &path,
+        &header_pairs,
+        signed.as_ref(),
+    ))
+    .await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "deleted": true, "path": path })),
+    ))
+}
+
+async fn handle_fs_admin_get(
+    State(state): State<AppState>,
+    uri: Uri,
+    Path((raw_slug, path)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    reject_artifact_host(&state, &headers, &uri)?;
+    let slug = Slug::try_from(raw_slug)?;
+    let header_pairs = collect_headers(&headers);
+    let Some((bytes, content_type)) =
+        run_compat(state.service().fs_admin_get(&header_pairs, &slug, &path)).await?
+    else {
+        return Err(Error::NotFound(format!("file '{path}' not found")).into());
+    };
+    Ok(build_fs_response(bytes, &content_type))
 }
 
 async fn handle_oauth_authorize_get(
