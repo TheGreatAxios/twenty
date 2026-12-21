@@ -33,7 +33,10 @@ fn render_push_human(response: &PublishResponse) -> String {
             "Visibility:",
             &render_visibility_badge(&response.artifact.visibility),
         ))
-        .line(label("Size:      ", &format!("{}B", response.artifact.size_bytes)))
+        .line(label(
+            "Size:      ",
+            &format!("{}B", response.artifact.size_bytes),
+        ))
         .render();
     format!("{card}\n{url}")
 }
