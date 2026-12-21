@@ -27,7 +27,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-squelch = "0.2"
+squelch = { version = "0.3", features = ["full"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 twenty-core = { version = "0.5.1", path = "../twenty-core" }
 

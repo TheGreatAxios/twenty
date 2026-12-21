@@ -1,9 +1,9 @@
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use squelch::style::{Align, Badge, Card, Color, Palette, Style, Table};
 use twenty_core::http::percent_encode;
 use twenty_core::{
     Artifact, Error, MintedToken, PrincipalInfo, SignedLinkResponse, TokenRecord, Visibility,
@@ -380,111 +380,180 @@ pub(crate) async fn run_db_delete(args: &DbDeleteArgs) -> Result<DbDeleteRespons
     decode_json_response(resp, "db delete").await
 }
 
+fn render_label(key: &str, value: &str) -> String {
+    let label = Style::new().fg(Palette::MUTED).render(key);
+    format!("{label} {value}")
+}
+
+fn render_muted(text: &str) -> String {
+    Style::new().fg(Palette::MUTED).render(text)
+}
+
+pub(crate) fn render_visibility_badge(visibility: &Visibility) -> String {
+    let (label, bg) = match visibility {
+        Visibility::Public => ("public", Palette::SUCCESS),
+        Visibility::Private => ("private", Palette::MUTED),
+        Visibility::Signed { .. } => ("signed", Palette::INFO),
+    };
+    Badge::new(label).fg(Color::Ansi(0)).bg(bg).render()
+}
+
 pub(crate) fn render_login_human(res: &LoginResult) -> String {
-    format!(
-        "Logged in to {} as {} (scopes: {})",
-        res.server,
-        res.principal,
+    let scopes = if res.scopes.is_empty() {
+        "(none)".to_string()
+    } else {
         res.scopes.join(", ")
-    )
+    };
+    Card::new("Logged In to Twenty")
+        .line(render_label("Server:   ", &res.server))
+        .line(render_label("Principal:", &res.principal))
+        .line(render_label("Scopes:   ", &scopes))
+        .render()
 }
 
 pub(crate) fn render_logout_human(res: &LogoutResult) -> String {
     if res.removed {
-        format!("Logged out of {}.", res.server)
+        Style::new()
+            .fg(Palette::SUCCESS)
+            .render(&format!("Logged out of {}.", res.server))
     } else {
-        format!("No stored credentials found for {}.", res.server)
+        render_muted(&format!("No stored credentials found for {}.", res.server))
     }
 }
 
 pub(crate) fn render_whoami_human(info: &PrincipalInfo) -> String {
-    let role = if info.is_admin { "admin" } else { "member" };
+    let role = if info.is_admin {
+        Badge::new("admin")
+            .fg(Color::Ansi(0))
+            .bg(Palette::ACCENT)
+            .render()
+    } else {
+        Badge::new("member")
+            .fg(Color::Ansi(0))
+            .bg(Palette::INFO)
+            .render()
+    };
     let scopes = if info.scopes.is_empty() {
         "(none)".to_string()
     } else {
         info.scopes.join(", ")
     };
-    format!("{} ({role})\nscopes: {scopes}", info.principal)
+    Card::new("Twenty Identity")
+        .line(render_label(
+            "Principal:",
+            &format!("{} {role}", info.principal),
+        ))
+        .line(render_label("Scopes:   ", &scopes))
+        .render()
 }
 
 pub(crate) fn render_list_human(docs: &[Artifact]) -> String {
     if docs.is_empty() {
-        return "No artifacts found.".to_string();
+        return render_muted("No artifacts found.");
     }
-    let mut out = String::new();
+    let mut table = Table::new(["Slug", "Visibility", "Size", "Owner"]).align_col(2, Align::Right);
     for doc in docs {
-        let vis = match doc.visibility {
-            Visibility::Public => "public",
-            Visibility::Private => "private",
-            Visibility::Signed { .. } => "signed",
-        };
-        let _ = writeln!(
-            out,
-            "{}\t{vis}\t{}B\t{}",
-            doc.slug, doc.size_bytes, doc.owner
-        );
+        table = table.row([
+            doc.slug.as_str().to_string(),
+            render_visibility_badge(&doc.visibility),
+            format!("{}B", doc.size_bytes),
+            doc.owner.clone(),
+        ]);
     }
-    out.trim_end().to_string()
+    table.render()
 }
 
 pub(crate) fn render_delete_human(res: &DeleteResult) -> String {
-    format!("Deleted '{}'.", res.slug)
+    format!(
+        "{} {}",
+        Badge::new("deleted")
+            .fg(Color::Ansi(0))
+            .bg(Palette::WARN)
+            .render(),
+        res.slug
+    )
 }
 
 pub(crate) fn render_sign_human(res: &SignedLinkResponse) -> String {
-    res.signed_url.clone()
+    format!(
+        "{}\n{}",
+        Style::new()
+            .fg(Palette::SUCCESS)
+            .bold()
+            .render("Signed link ready:"),
+        res.signed_url
+    )
 }
 
 pub(crate) fn render_token_create_human(minted: &MintedToken) -> String {
-    format!(
-        "Token '{}' ({}) minted (scopes: {}):\n{}",
-        minted.name,
-        minted.id,
-        minted.scopes.join(", "),
-        minted.token
-    )
+    let scopes = if minted.scopes.is_empty() {
+        "(none)".to_string()
+    } else {
+        minted.scopes.join(", ")
+    };
+    let card = Card::new("API Token Minted")
+        .line(render_label("Name:  ", &minted.name))
+        .line(render_label("ID:    ", &minted.id))
+        .line(render_label("Scopes:", &scopes))
+        .render();
+    format!("{card}\n{}", minted.token)
 }
 
 pub(crate) fn render_token_list_human(resp: &TokenListResponse) -> String {
     if resp.tokens.is_empty() {
-        return "No API tokens found.".to_string();
+        return render_muted("No API tokens found.");
     }
-    let mut out = String::new();
+    let mut table = Table::new(["ID", "Name", "Status", "Scopes"]);
     for tok in &resp.tokens {
         let status = if tok.revoked_at.is_some() {
-            "revoked"
+            Badge::new("revoked")
+                .fg(Color::Ansi(0))
+                .bg(Palette::ERROR)
+                .render()
         } else {
-            "active"
+            Badge::new("active")
+                .fg(Color::Ansi(0))
+                .bg(Palette::SUCCESS)
+                .render()
         };
-        let _ = writeln!(
-            out,
-            "{}\t{}\t{status}\t{}",
-            tok.id,
-            tok.name,
-            tok.scopes.join(",")
-        );
+        table = table.row([
+            tok.id.clone(),
+            tok.name.clone(),
+            status,
+            tok.scopes.join(", "),
+        ]);
     }
-    out.trim_end().to_string()
+    table.render()
 }
 
 pub(crate) fn render_token_revoke_human(resp: &TokenRevokeResponse) -> String {
     if resp.revoked {
-        format!("Revoked token '{}'.", resp.id)
+        format!(
+            "{} token '{}'",
+            Badge::new("revoked")
+                .fg(Color::Ansi(0))
+                .bg(Palette::WARN)
+                .render(),
+            resp.id
+        )
     } else {
-        format!("Token '{}' was not found or already revoked.", resp.id)
+        render_muted(&format!(
+            "Token '{}' was not found or already revoked.",
+            resp.id
+        ))
     }
 }
 
 pub(crate) fn render_db_list_human(resp: &DbListResponse) -> String {
     if resp.items.is_empty() {
-        return format!("No items in '{}/{}'.", resp.slug, resp.collection);
+        return render_muted(&format!("No items in '{}/{}'.", resp.slug, resp.collection));
     }
-    let mut out = String::new();
+    let mut table = Table::new(["Key", "Value"]);
     for item in &resp.items {
         let encoded = serde_json::to_string(&item.value).unwrap_or_else(|_| "null".to_string());
-        let _ = writeln!(out, "{}\t{encoded}", item.key);
+        table = table.row([item.key.clone(), encoded]);
     }
-    out.trim_end().to_string()
+    table.render()
 }
 
 pub(crate) fn render_db_get_human(res: &DbGetResult) -> String {
@@ -492,17 +561,35 @@ pub(crate) fn render_db_get_human(res: &DbGetResult) -> String {
 }
 
 pub(crate) fn render_db_put_human(resp: &DbPutResponse) -> String {
-    format!("Saved '{}/{}/{}'.", resp.slug, resp.collection, resp.key)
+    format!(
+        "{} {}/{}/{}",
+        Badge::new("saved")
+            .fg(Color::Ansi(0))
+            .bg(Palette::SUCCESS)
+            .render(),
+        resp.slug,
+        resp.collection,
+        resp.key
+    )
 }
 
 pub(crate) fn render_db_delete_human(resp: &DbDeleteResponse) -> String {
     if resp.deleted {
-        format!("Deleted '{}/{}/{}'.", resp.slug, resp.collection, resp.key)
-    } else {
         format!(
+            "{} {}/{}/{}",
+            Badge::new("deleted")
+                .fg(Color::Ansi(0))
+                .bg(Palette::WARN)
+                .render(),
+            resp.slug,
+            resp.collection,
+            resp.key
+        )
+    } else {
+        render_muted(&format!(
             "Key '{}/{}/{}' was not found.",
             resp.slug, resp.collection, resp.key
-        )
+        ))
     }
 }
 
@@ -541,5 +628,35 @@ mod tests {
             parse_json_or_at_file(&arg).expect("from file"),
             serde_json::json!({ "count": 42 })
         );
+    }
+
+    #[test]
+    fn styled_human_formatters_render_cards_tables_and_badges() {
+        let whoami = PrincipalInfo {
+            principal: "alice@example.test".to_string(),
+            is_admin: true,
+            mfa_enrolled: false,
+            scopes: vec!["publish".to_string(), "read".to_string()],
+        };
+        let whoami_plain = squelch::style::strip_ansi(&render_whoami_human(&whoami));
+        assert!(whoami_plain.contains("Twenty Identity"));
+        assert!(whoami_plain.contains("alice@example.test"));
+        assert!(whoami_plain.contains("admin"));
+
+        let list = TokenListResponse {
+            tokens: vec![TokenRecord {
+                id: "tok_1".to_string(),
+                name: "ci".to_string(),
+                principal: "alice@example.test".to_string(),
+                scopes: vec!["publish".to_string()],
+                created_at: 1_700_000_000,
+                expires_at: None,
+                revoked_at: None,
+            }],
+        };
+        let list_plain = squelch::style::strip_ansi(&render_token_list_human(&list));
+        assert!(list_plain.contains("tok_1"));
+        assert!(list_plain.contains("active"));
+        assert!(list_plain.contains("publish"));
     }
 }

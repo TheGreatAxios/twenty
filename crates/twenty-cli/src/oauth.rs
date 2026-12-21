@@ -5,6 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use squelch::log::Logger;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use twenty_core::http::{percent_decode_form, percent_encode};
@@ -262,7 +263,10 @@ pub(crate) async fn run_login(args: LoginArgs) -> Result<LoginResult, Error> {
     let state = generate_state()?;
     let authorize_url = build_authorize_url(&server_base, &redirect_uri, &challenge, &state);
 
-    eprintln!("Open this URL to authorize twenty CLI:\n  {authorize_url}");
+    Logger::new().prefix("twenty").info(
+        "open URL to authorize twenty CLI",
+        &[("url", &authorize_url)],
+    );
     if !args.no_browser {
         try_open_browser(&authorize_url);
     }

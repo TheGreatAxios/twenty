@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::Value as JsonValue;
+use squelch::style::{Card, Palette, Style};
 use squelch::Squelch;
 use twenty_core::{
     system_clock, AssetPath, Error, PublishAsset, PublishRequest, PublishResponse, Slug,
@@ -11,6 +12,7 @@ use twenty_core::{
 };
 
 use crate::cli::PushArgs;
+use crate::commands::render_visibility_badge;
 use crate::http_client::{decode_json_response, prepare_client};
 use crate::to_squelch_error;
 
@@ -19,13 +21,21 @@ const MAX_DIR_DEPTH: usize = 32;
 /// Executes `twenty push`, emitting formatted output through `squelch`.
 pub(crate) async fn run_push(io: &Squelch, args: PushArgs) -> ExitCode {
     let res = push_artifact(&args).await.map_err(to_squelch_error);
-    io.finish(res, |response| {
-        response
-            .signed_url
-            .as_deref()
-            .unwrap_or(&response.url)
-            .to_string()
-    })
+    io.finish(res, render_push_human)
+}
+
+fn render_push_human(response: &PublishResponse) -> String {
+    let url = response.signed_url.as_deref().unwrap_or(&response.url);
+    let label = |k: &str, v: &str| format!("{} {v}", Style::new().fg(Palette::MUTED).render(k));
+    let card = Card::new("Published Artifact")
+        .line(label("Slug:      ", response.artifact.slug.as_str()))
+        .line(label(
+            "Visibility:",
+            &render_visibility_badge(&response.artifact.visibility),
+        ))
+        .line(label("Size:      ", &format!("{}B", response.artifact.size_bytes)))
+        .render();
+    format!("{card}\n{url}")
 }
 
 /// Collects assets, builds a [`PublishRequest`], and sends it to `<server>/api/publish`.
