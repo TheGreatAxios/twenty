@@ -1,13 +1,17 @@
 //! Shared WASM and native `axum::Router` for `twenty`.
 
+use std::convert::Infallible;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
+use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
 use axum::extract::rejection::{BytesRejection, JsonRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::handler::Handler;
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -42,11 +46,28 @@ button:hover { background: #333336; }
 a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #d2d2d7; color: #1d1d1f; text-decoration: none; font-size: 14px; font-weight: 500; }"#;
 const OAUTH_CSRF_TTL_SECS: i64 = 600;
 const OAUTH_MAX_STATE_LEN: usize = 256;
+const IPV6_RATE_LIMIT_PREFIX_MASK: u128 = 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+
+/// Source of the client IP address used for unauthenticated rate limiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientIpSource {
+    /// Use the peer socket address supplied by the HTTP server through
+    /// `ConnectInfo<SocketAddr>`. No request headers are trusted.
+    #[default]
+    Peer,
+    /// Trust Cloudflare's `CF-Connecting-IP` header. Enable this only when every
+    /// request passes through Cloudflare, which overwrites the header.
+    Cloudflare,
+    /// Trust the entry appended by the rightmost `trusted_proxy_hops` reverse
+    /// proxies in `X-Forwarded-For`.
+    XForwardedFor { trusted_proxy_hops: usize },
+}
 
 #[derive(Clone)]
 pub struct HttpOptions {
     pub max_body_bytes: usize,
     pub magic_link: Option<MagicLinkConfig>,
+    pub client_ip_source: ClientIpSource,
     #[cfg(not(target_arch = "wasm32"))]
     pub mailer: Option<MailSender>,
     #[cfg(target_arch = "wasm32")]
@@ -58,6 +79,7 @@ impl fmt::Debug for HttpOptions {
         f.debug_struct("HttpOptions")
             .field("max_body_bytes", &self.max_body_bytes)
             .field("has_magic_link", &self.magic_link.is_some())
+            .field("client_ip_source", &self.client_ip_source)
             .field("has_mailer", &self.mailer.is_some())
             .finish()
     }
@@ -76,6 +98,7 @@ impl HttpOptions {
         Self {
             max_body_bytes: default_max,
             magic_link: None,
+            client_ip_source: ClientIpSource::Peer,
             mailer: None,
         }
     }
@@ -89,6 +112,12 @@ impl HttpOptions {
     #[must_use]
     pub fn with_magic_link(mut self, config: MagicLinkConfig) -> Self {
         self.magic_link = Some(config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_client_ip_source(mut self, source: ClientIpSource) -> Self {
+        self.client_ip_source = source;
         self
     }
 
@@ -801,10 +830,11 @@ async fn handle_passkey_login_options(
     State(state): State<AppState>,
     uri: Uri,
     headers: HeaderMap,
+    PeerAddress(peer_ip): PeerAddress,
 ) -> Result<impl IntoResponse, ApiError> {
     reject_artifact_host(&state, &headers, &uri)?;
     validate_api_csrf(&headers, &uri)?;
-    let client_key = rate_limit_client_key(&headers);
+    let client_key = rate_limit_client_key(&state.opts, &headers, peer_ip);
     let options = run_compat(
         state
             .service()
@@ -1612,29 +1642,95 @@ fn is_root_host(headers: &HeaderMap, uri: &Uri, root_host: &str) -> bool {
     host.ends_with(".workers.dev")
 }
 
-fn normalize_ip_token(raw: &str) -> Option<String> {
-    let first = raw.split(',').next()?.trim();
-    let ip: IpAddr = first.parse().ok()?;
-    Some(ip.to_canonical().to_string())
+struct PeerAddress(Option<IpAddr>);
+
+impl<S> FromRequestParts<S> for PeerAddress
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip())
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<MockConnectInfo<SocketAddr>>()
+                    .map(|info| info.0.ip())
+            })
+            .or_else(|| parts.extensions.get::<SocketAddr>().map(SocketAddr::ip));
+        #[cfg(target_arch = "wasm32")]
+        let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
+        std::future::ready(Ok(Self(peer_ip)))
+    }
 }
 
-fn rate_limit_client_key(headers: &HeaderMap) -> String {
-    if let Some(cf_ip) = headers.get("cf-connecting-ip") {
-        return cf_ip
-            .to_str()
-            .ok()
-            .and_then(normalize_ip_token)
-            .unwrap_or_else(|| "unknown".to_string());
-    }
-    for name in ["x-forwarded-for", "x-real-ip"] {
-        let Some(value) = headers.get(name) else {
-            continue;
-        };
-        if let Some(ip) = value.to_str().ok().and_then(normalize_ip_token) {
-            return ip;
+fn parse_client_ip(raw: &str) -> Option<IpAddr> {
+    raw.trim().parse::<IpAddr>().ok()
+}
+
+fn normalize_client_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(ipv4) => ipv4.to_string(),
+        IpAddr::V6(ipv6) => {
+            let prefix = u128::from(ipv6) & IPV6_RATE_LIMIT_PREFIX_MASK;
+            format!("{}/64", Ipv6Addr::from(prefix))
         }
     }
-    "unknown".to_string()
+}
+
+fn cloudflare_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let mut values = headers.get_all("cf-connecting-ip").iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = value.to_str().ok()?;
+    if raw.contains(',') {
+        return None;
+    }
+    parse_client_ip(raw)
+}
+
+fn forwarded_for_client_ip(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr> {
+    if trusted_proxy_hops == 0 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let raw = value.to_str().ok()?;
+        for entry in raw.split(',') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            entries.push(trimmed);
+        }
+    }
+    let index = entries.len().checked_sub(trusted_proxy_hops)?;
+    entries.get(index).copied().and_then(parse_client_ip)
+}
+
+fn rate_limit_client_key(
+    opts: &HttpOptions,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> String {
+    let ip = match opts.client_ip_source {
+        ClientIpSource::Peer => peer_ip,
+        ClientIpSource::Cloudflare => cloudflare_client_ip(headers),
+        ClientIpSource::XForwardedFor { trusted_proxy_hops } => {
+            forwarded_for_client_ip(headers, trusted_proxy_hops)
+        }
+    };
+    ip.map_or_else(|| "unknown".to_string(), normalize_client_ip)
 }
 
 fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -2053,6 +2149,107 @@ fn render_oauth_consent_html(
 #[cfg(test)]
 mod tests {
     use super::{parse_protected_prefixes, path_matches_protected_prefixes};
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn client_ip_keys_fail_closed_and_normalize_ipv6_subnets() {
+        use std::net::IpAddr;
+
+        use axum::http::{HeaderMap, HeaderValue};
+
+        use super::{
+            forwarded_for_client_ip, normalize_client_ip, rate_limit_client_key, ClientIpSource,
+            HttpOptions,
+        };
+
+        let parse = |raw: &str| raw.parse::<IpAddr>().expect("ip address");
+        assert_eq!(
+            normalize_client_ip(parse("::ffff:203.0.113.10")),
+            "203.0.113.10"
+        );
+        let v6_a = normalize_client_ip(parse("2001:db8:abcd:1::1"));
+        let v6_b = normalize_client_ip(parse("2001:db8:abcd:1::ffff"));
+        let v6_other = normalize_client_ip(parse("2001:db8:abcd:2::1"));
+        assert_eq!(v6_a, "2001:db8:abcd:1::/64");
+        assert_eq!(v6_a, v6_b);
+        assert_ne!(v6_a, v6_other);
+
+        let mut xff = HeaderMap::new();
+        xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7"),
+        );
+        assert_eq!(forwarded_for_client_ip(&xff, 1), Some(parse("203.0.113.7")));
+        assert_eq!(forwarded_for_client_ip(&xff, 0), None);
+        assert_eq!(forwarded_for_client_ip(&xff, 3), None);
+
+        let mut two_proxies = HeaderMap::new();
+        two_proxies.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, 203.0.113.7, 10.0.0.2"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&two_proxies, 2),
+            Some(parse("203.0.113.7"))
+        );
+
+        let mut malformed_left = HeaderMap::new();
+        malformed_left.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip, 203.0.113.7"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&malformed_left, 1),
+            Some(parse("203.0.113.7"))
+        );
+
+        let mut malformed_selected = HeaderMap::new();
+        malformed_selected.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, not-an-ip"),
+        );
+        assert_eq!(forwarded_for_client_ip(&malformed_selected, 1), None);
+
+        let mut spoof_headers = HeaderMap::new();
+        spoof_headers.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.8"));
+        spoof_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7"),
+        );
+        let default_opts = HttpOptions::new();
+        assert_eq!(default_opts.client_ip_source, ClientIpSource::Peer);
+        assert_eq!(
+            rate_limit_client_key(&default_opts, &spoof_headers, Some(parse("203.0.113.5"))),
+            "203.0.113.5"
+        );
+        assert_eq!(
+            rate_limit_client_key(&default_opts, &spoof_headers, None),
+            "unknown"
+        );
+
+        let cloudflare_opts = HttpOptions::new().with_client_ip_source(ClientIpSource::Cloudflare);
+        assert_eq!(
+            rate_limit_client_key(&cloudflare_opts, &spoof_headers, None),
+            "198.51.100.8"
+        );
+        let mut no_cf_headers = HeaderMap::new();
+        no_cf_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7"),
+        );
+        assert_eq!(
+            rate_limit_client_key(&cloudflare_opts, &no_cf_headers, Some(parse("203.0.113.5"))),
+            "unknown"
+        );
+
+        let proxy_opts = HttpOptions::new().with_client_ip_source(ClientIpSource::XForwardedFor {
+            trusted_proxy_hops: 1,
+        });
+        assert_eq!(
+            rate_limit_client_key(&proxy_opts, &spoof_headers, None),
+            "203.0.113.7"
+        );
+    }
 
     #[test]
     fn protected_prefixes_normalize_match_and_fail_closed_on_tricks() {

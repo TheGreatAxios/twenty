@@ -1,10 +1,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
+use axum::extract::connect_info::ConnectInfo;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -12,10 +14,10 @@ use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use twenty_core::{
-    build_router, fixed_clock, sign_session_cookie, AssetPath, Email, HttpOptions, InMemoryAssets,
-    InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest, SecretString,
-    ServiceConfig, Slug, Twenty, Visibility, DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS,
-    SESSION_COOKIE_NAME,
+    build_router, fixed_clock, sign_session_cookie, AssetPath, ClientIpSource, Email, HttpOptions,
+    InMemoryAssets, InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest,
+    SecretString, ServiceConfig, Slug, Twenty, Visibility, DEFAULT_SESSION_TTL_SECS,
+    DEFAULT_TOKEN_TTL_SECS, SESSION_COOKIE_NAME,
 };
 
 const SECRET: &str = "test-signing-secret-at-least-32-bytes";
@@ -1515,7 +1517,10 @@ async fn passkey_login_options_rate_limit_is_shared_and_per_client() {
             Arc::clone(&clock),
         )
         .expect("service");
-        build_router(Arc::new(service), HttpOptions::new())
+        build_router(
+            Arc::new(service),
+            HttpOptions::new().with_client_ip_source(ClientIpSource::Cloudflare),
+        )
     };
 
     for _ in 0..30 {
@@ -1566,6 +1571,45 @@ async fn passkey_login_options_rate_limit_is_shared_and_per_client() {
         .expect("oneshot");
     assert_eq!(other.status(), StatusCode::OK);
 
+    // IPv6 addresses in the same /64 subnet share one bucket.
+    for idx in 1..=30_u32 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/passkey/login/options")
+            .header(header::HOST, root_host)
+            .header("cf-connecting-ip", format!("2001:db8:abcd:1::{idx:x}"))
+            .body(Body::empty())
+            .expect("req");
+        let resp = build_router().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let ipv6_denied = build_router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/passkey/login/options")
+                .header(header::HOST, root_host)
+                .header("cf-connecting-ip", "2001:db8:abcd:1::ffff")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(ipv6_denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    let ipv6_other_subnet = build_router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/passkey/login/options")
+                .header(header::HOST, root_host)
+                .header("cf-connecting-ip", "2001:db8:abcd:2::1")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(ipv6_other_subnet.status(), StatusCode::OK);
+
     now.fetch_add(60, Ordering::Relaxed);
     let recovered = build_router()
         .oneshot(
@@ -1580,6 +1624,77 @@ async fn passkey_login_options_rate_limit_is_shared_and_per_client() {
         .await
         .expect("oneshot");
     assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_login_options_uses_peer_and_ignores_spoofable_headers_by_default() {
+    let (_now, clock) = fixed_clock(1_700_000_000);
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+    let assets: twenty_core::DynAssetStore = Arc::new(InMemoryAssets::new());
+    let state: twenty_core::DynStateStore = Arc::new(InMemoryState::new());
+
+    let build_router = || {
+        let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+        let service = Twenty::new(
+            config,
+            Arc::clone(&assets),
+            Arc::clone(&state),
+            Arc::clone(&clock),
+        )
+        .expect("service");
+        build_router(Arc::new(service), HttpOptions::new())
+    };
+
+    let login_options_request = |peer: Option<&str>, variant: u32| {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/passkey/login/options")
+            .header(header::HOST, root_host)
+            .header("cf-connecting-ip", format!("198.51.100.{variant}"))
+            .header("x-forwarded-for", format!("192.0.2.{variant}"))
+            .header("x-real-ip", format!("203.0.113.{variant}"));
+        if let Some(peer) = peer {
+            let addr = peer.parse::<SocketAddr>().expect("peer address");
+            builder = builder.extension(ConnectInfo(addr));
+        }
+        builder.body(Body::empty()).expect("req")
+    };
+
+    // The peer address is the only trusted source by default, even when spoofed headers rotate.
+    for variant in 1..=30_u32 {
+        let resp = build_router()
+            .oneshot(login_options_request(Some("203.0.113.20:40000"), variant))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let denied = build_router()
+        .oneshot(login_options_request(Some("203.0.113.20:40001"), 31))
+        .await
+        .expect("oneshot");
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let other_peer = build_router()
+        .oneshot(login_options_request(Some("203.0.113.21:40000"), 32))
+        .await
+        .expect("oneshot");
+    assert_eq!(other_peer.status(), StatusCode::OK);
+
+    // With no peer information, requests fail closed to the shared unknown bucket.
+    for variant in 1..=30_u32 {
+        let resp = build_router()
+            .oneshot(login_options_request(None, variant))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let unknown_denied = build_router()
+        .oneshot(login_options_request(None, 31))
+        .await
+        .expect("oneshot");
+    assert_eq!(unknown_denied.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

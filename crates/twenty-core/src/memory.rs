@@ -594,4 +594,45 @@ mod tests {
             .expect("consume newest login challenge");
         assert!(newest.is_some());
     }
+
+    #[tokio::test]
+    async fn concurrent_last_two_passkey_deletions_keep_one_passkey() {
+        let state = InMemoryState::new();
+        for credential_id in ["cred-1", "cred-2"] {
+            let inserted = state
+                .create_passkey(&PasskeyRecord {
+                    credential_id: credential_id.to_string(),
+                    email: "admin@example.com".to_string(),
+                    pubkey_sec1_b64: "unused".to_string(),
+                    sign_count: 0,
+                    label: "test".to_string(),
+                    created_at: 1_700_000_000,
+                })
+                .await
+                .expect("create passkey");
+            assert!(inserted);
+        }
+
+        let (first, second) = tokio::join!(
+            state.delete_passkey_for_email_with_policy(
+                "cred-1",
+                "admin@example.com",
+                PasskeyDeletionPolicy::KeepAtLeastOne,
+            ),
+            state.delete_passkey_for_email_with_policy(
+                "cred-2",
+                "admin@example.com",
+                PasskeyDeletionPolicy::KeepAtLeastOne,
+            ),
+        );
+        let outcomes = [first.expect("delete first"), second.expect("delete second")];
+        assert!(outcomes.contains(&DeletePasskeyOutcome::Deleted));
+        assert!(outcomes.contains(&DeletePasskeyOutcome::LastPasskeyBlocked));
+
+        let remaining = state
+            .list_passkeys_for_email("admin@example.com")
+            .await
+            .expect("list passkeys");
+        assert_eq!(remaining.len(), 1);
+    }
 }

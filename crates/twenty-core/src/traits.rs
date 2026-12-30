@@ -88,24 +88,7 @@ pub trait StateStore {
         credential_id: &str,
         email: &str,
         policy: PasskeyDeletionPolicy,
-    ) -> Result<DeletePasskeyOutcome, Error> {
-        let owned = self.list_passkeys_for_email(email).await?;
-        if !owned
-            .iter()
-            .any(|passkey| passkey.credential_id == credential_id)
-        {
-            return Ok(DeletePasskeyOutcome::NotFound);
-        }
-        if policy == PasskeyDeletionPolicy::KeepAtLeastOne && owned.len() <= 1 {
-            return Ok(DeletePasskeyOutcome::LastPasskeyBlocked);
-        }
-        let deleted = self.delete_passkey_for_email(credential_id, email).await?;
-        Ok(if deleted {
-            DeletePasskeyOutcome::Deleted
-        } else {
-            DeletePasskeyOutcome::NotFound
-        })
-    }
+    ) -> Result<DeletePasskeyOutcome, Error>;
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;
