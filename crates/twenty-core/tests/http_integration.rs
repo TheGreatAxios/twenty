@@ -1357,8 +1357,8 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Admin deletes own passkey -> /api/me returns mfa_enrolled = false again.
-    let (status, headers, body) = send_json(
+    // Without a magic-link fallback, deleting the last passkey is blocked (409 Conflict).
+    let (status, headers, _) = send_json(
         &router,
         Method::DELETE,
         root_host,
@@ -1367,19 +1367,12 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(
         headers
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
-    );
-    assert_eq!(
-        serde_json::from_slice::<JsonValue>(&body)
-            .expect("json")
-            .get("deleted")
-            .and_then(JsonValue::as_bool),
-        Some(true)
     );
     let (_, _, body) = send_json(
         &router,
@@ -1395,7 +1388,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
             .expect("json")
             .get("mfa_enrolled")
             .and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
 }
 
@@ -1502,4 +1495,165 @@ async fn passkey_management_rejects_bearer_tokens() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn passkey_login_options_rate_limit_is_shared_and_per_client() {
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+    let assets: twenty_core::DynAssetStore = Arc::new(InMemoryAssets::new());
+    let state: twenty_core::DynStateStore = Arc::new(InMemoryState::new());
+
+    let build_router = || {
+        let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+        let service = Twenty::new(
+            config,
+            Arc::clone(&assets),
+            Arc::clone(&state),
+            Arc::clone(&clock),
+        )
+        .expect("service");
+        build_router(Arc::new(service), HttpOptions::new())
+    };
+
+    for _ in 0..30 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/passkey/login/options")
+            .header(header::HOST, root_host)
+            .header("cf-connecting-ip", "203.0.113.10")
+            .body(Body::empty())
+            .expect("req");
+        let resp = build_router().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let denied = build_router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/passkey/login/options")
+                .header(header::HOST, root_host)
+                .header("cf-connecting-ip", "::ffff:203.0.113.10")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(denied.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        denied
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let other = build_router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/passkey/login/options")
+                .header(header::HOST, root_host)
+                .header("cf-connecting-ip", "198.51.100.7")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(other.status(), StatusCode::OK);
+
+    now.fetch_add(60, Ordering::Relaxed);
+    let recovered = build_router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/passkey/login/options")
+                .header(header::HOST, root_host)
+                .header("cf-connecting-ip", "203.0.113.10")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oneshot");
+    assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_delete_last_is_allowed_when_magic_link_fallback_exists() {
+    let (router, now, _) = test_app();
+    let secret = SecretString::new(SECRET).expect("secret");
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_cookie(
+            &secret,
+            &Email::try_from(ADMIN_EMAIL).expect("admin email"),
+            now.load(Ordering::Relaxed) + 3600,
+        )
+        .expect("cookie")
+    );
+    let (_, _, body) = send_json(
+        &router,
+        Method::POST,
+        BASE_DOMAIN,
+        "/api/auth/passkey/register/options",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let challenge = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    let cred_id = b"fallback-credential";
+    let cred_b64 = URL_SAFE_NO_PAD.encode(cred_id);
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x44; 32]).expect("key");
+    let client_data = URL_SAFE_NO_PAD.encode(
+        json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": format!("https://{BASE_DOMAIN}"),
+        })
+        .to_string(),
+    );
+    let att = build_test_attestation(BASE_DOMAIN, 0x45, 0, cred_id, &key);
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        BASE_DOMAIN,
+        "/api/auth/passkey/register/verify",
+        Some(&cookie),
+        Some(json!({
+            "id": cred_b64,
+            "response": {
+                "clientDataJSON": client_data,
+                "attestationObject": att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = send_json(
+        &router,
+        Method::DELETE,
+        BASE_DOMAIN,
+        &format!("/api/auth/passkeys/{cred_b64}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
 }

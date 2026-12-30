@@ -3,8 +3,9 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use twenty_core::{
-    Artifact, Email, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, Slug, StateStore,
-    TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Email, Error, MemberRecord, OAuthCodeRecord,
+    PasskeyDeletionPolicy, PasskeyRecord, RateLimitDecision, Slug, StateStore, TokenRecord,
+    WebAuthnChallenge,
 };
 use wasm_bindgen::JsValue;
 use worker::send::SendWrapper;
@@ -109,8 +110,25 @@ struct AuthListPasskeysResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct AuthRateLimitCheckResponse {
+    decision: RateLimitDecision,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthDeletePasskeyResponse {
+    outcome: DeletePasskeyOutcome,
+}
+
+#[derive(Debug, Deserialize)]
 struct AuthUpdatePasskeySignCountResponse {
     updated: bool,
+}
+
+fn passkey_policy_param(policy: PasskeyDeletionPolicy) -> &'static str {
+    match policy {
+        PasskeyDeletionPolicy::KeepAtLeastOne => "keep_at_least_one",
+        PasskeyDeletionPolicy::AllowLast => "allow_last",
+    }
 }
 
 fn build_url_with_query(base: &str, params: &[(&str, &str)]) -> Result<String, Error> {
@@ -194,6 +212,27 @@ impl DoStateStore {
             )));
         }
         Ok(bytes)
+    }
+
+    async fn delete_passkey_request(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
+        let url = build_url_with_query(
+            &format!("{DO_BASE_URL}/auth/passkeys/delete"),
+            &[
+                ("credential_id", credential_id),
+                ("email", email),
+                ("policy", passkey_policy_param(policy)),
+            ],
+        )?;
+        let req = build_empty_request(Method::Delete, &url)?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthDeletePasskeyResponse = serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Storage(format!("failed to decode DO passkey delete: {err}")))?;
+        Ok(parsed.outcome)
     }
 
     async fn get_flag(&self, key: &str) -> Result<Option<String>, Error> {
@@ -584,20 +623,50 @@ impl StateStore for DoStateStore {
         Ok(parsed.updated)
     }
 
+    async fn check_rate_limit(
+        &self,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error> {
+        let url = format!("{DO_BASE_URL}/auth/rate-limit/check");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({
+                "key": key,
+                "limit": limit,
+                "window_secs": window_secs,
+                "now_unix": now_unix,
+            }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthRateLimitCheckResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            Error::Storage(format!("failed to decode DO rate limit check: {err}"))
+        })?;
+        Ok(parsed.decision)
+    }
+
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
     ) -> Result<bool, Error> {
-        let url = build_url_with_query(
-            &format!("{DO_BASE_URL}/auth/passkeys/delete"),
-            &[("credential_id", credential_id), ("email", email)],
-        )?;
-        let req = build_empty_request(Method::Delete, &url)?;
-        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
-        let parsed: KvDeleteResponse = serde_json::from_slice(&bytes)
-            .map_err(|err| Error::Storage(format!("failed to decode DO passkey delete: {err}")))?;
-        Ok(parsed.deleted)
+        let outcome = self
+            .delete_passkey_request(credential_id, email, PasskeyDeletionPolicy::AllowLast)
+            .await?;
+        Ok(outcome == DeletePasskeyOutcome::Deleted)
+    }
+
+    async fn delete_passkey_for_email_with_policy(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
+        self.delete_passkey_request(credential_id, email, policy)
+            .await
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {

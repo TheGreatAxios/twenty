@@ -1,6 +1,7 @@
 //! Shared WASM and native `axum::Router` for `twenty`.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -20,7 +21,10 @@ use crate::auth::{
 };
 use crate::crypto::{sign_oauth_csrf, verify_oauth_csrf, OAuthCsrfContext};
 use crate::service::{PasskeyLoginVerifyInput, PasskeyRegisterVerifyInput, Twenty};
-use crate::types::{Error, PublishRequest, ServeResponse, SignedQuery, DEFAULT_MAX_UPLOAD_BYTES};
+use crate::types::{
+    Error, PasskeyDeletionPolicy, PublishRequest, ServeResponse, SignedQuery,
+    DEFAULT_MAX_UPLOAD_BYTES,
+};
 use crate::validate::{AssetPath, Email, Slug};
 
 const FS_MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
@@ -110,6 +114,14 @@ impl HttpOptions {
         #[cfg(target_arch = "wasm32")]
         {
             self.mailer.as_deref().map(std::ops::Deref::deref)
+        }
+    }
+
+    fn passkey_deletion_policy(&self) -> PasskeyDeletionPolicy {
+        if self.magic_link.is_some() && self.mailer_ref().is_some() {
+            PasskeyDeletionPolicy::AllowLast
+        } else {
+            PasskeyDeletionPolicy::KeepAtLeastOne
         }
     }
 }
@@ -359,11 +371,29 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status =
             StatusCode::from_u16(self.0.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let retry_after_secs = match &self.0 {
+            Error::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        };
+        let no_store = matches!(&self.0, Error::Conflict(_) | Error::TooManyRequests { .. });
         let message = match self.0 {
             Error::InvalidConfig(_) | Error::Storage(_) => "internal server error".to_string(),
+            Error::TooManyRequests { message, .. } => message,
             other => other.to_string(),
         };
-        (status, Json(ErrorBody { error: message })).into_response()
+        let mut resp = (status, Json(ErrorBody { error: message })).into_response();
+        if let Some(secs) = retry_after_secs {
+            if let Ok(value) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        if no_store {
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+        resp
     }
 }
 
@@ -697,11 +727,12 @@ async fn handle_delete_passkey(
     reject_artifact_host(&state, &headers, &uri)?;
     validate_api_csrf(&headers, &uri)?;
     let header_pairs = collect_headers(&headers);
-    let deleted = run_compat(
-        state
-            .service()
-            .delete_passkey(&header_pairs, &credential_id),
-    )
+    let policy = state.opts.passkey_deletion_policy();
+    let deleted = run_compat(state.service().delete_passkey_with_policy(
+        &header_pairs,
+        &credential_id,
+        policy,
+    ))
     .await?;
     Ok((
         StatusCode::OK,
@@ -773,7 +804,13 @@ async fn handle_passkey_login_options(
 ) -> Result<impl IntoResponse, ApiError> {
     reject_artifact_host(&state, &headers, &uri)?;
     validate_api_csrf(&headers, &uri)?;
-    let options = run_compat(state.service().passkey_login_options()).await?;
+    let client_key = rate_limit_client_key(&headers);
+    let options = run_compat(
+        state
+            .service()
+            .passkey_login_options_for_client(&client_key),
+    )
+    .await?;
     Ok((
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -1573,6 +1610,31 @@ fn is_root_host(headers: &HeaderMap, uri: &Uri, root_host: &str) -> bool {
         return true;
     }
     host.ends_with(".workers.dev")
+}
+
+fn normalize_ip_token(raw: &str) -> Option<String> {
+    let first = raw.split(',').next()?.trim();
+    let ip: IpAddr = first.parse().ok()?;
+    Some(ip.to_canonical().to_string())
+}
+
+fn rate_limit_client_key(headers: &HeaderMap) -> String {
+    if let Some(cf_ip) = headers.get("cf-connecting-ip") {
+        return cf_ip
+            .to_str()
+            .ok()
+            .and_then(normalize_ip_token)
+            .unwrap_or_else(|| "unknown".to_string());
+    }
+    for name in ["x-forwarded-for", "x-real-ip"] {
+        let Some(value) = headers.get(name) else {
+            continue;
+        };
+        if let Some(ip) = value.to_str().ok().and_then(normalize_ip_token) {
+            return ip;
+        }
+    }
+    "unknown".to_string()
 }
 
 fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {

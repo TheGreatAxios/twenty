@@ -6,13 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value as JsonValue;
 
+use crate::rate_limit::FixedWindowRateLimiter;
 use crate::traits::{AssetStore, ClockFn, StateStore};
 use crate::types::{
-    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, OAuthCodeRecord, PasskeyDeletionPolicy,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use crate::validate::{BlobKey, Email, Slug};
 
-const MAX_WEBAUTHN_CHALLENGES: usize = 10_000;
+const MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE: usize = 10_000;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods)]
@@ -109,6 +111,7 @@ struct StateInner {
     oauth_codes: BTreeMap<String, OAuthCodeRecord>,
     passkeys: BTreeMap<String, PasskeyRecord>,
     webauthn_challenges: BTreeMap<String, WebAuthnChallenge>,
+    rate_limiter: FixedWindowRateLimiter,
     kv: BTreeMap<String, BTreeMap<String, JsonValue>>,
 }
 
@@ -310,18 +313,24 @@ impl StateStore for InMemoryState {
             .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
         g.webauthn_challenges
             .retain(|_, existing| existing.expires_at > now_unix);
-        if g.webauthn_challenges.len() >= MAX_WEBAUTHN_CHALLENGES
-            && !g.webauthn_challenges.contains_key(&challenge.challenge)
-        {
-            let evict = g
-                .webauthn_challenges
-                .len()
-                .saturating_sub(MAX_WEBAUTHN_CHALLENGES)
+        let same_purpose_count = g
+            .webauthn_challenges
+            .iter()
+            .filter(|(key, existing)| {
+                existing.purpose == challenge.purpose && key.as_str() != challenge.challenge
+            })
+            .count();
+        if same_purpose_count >= MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE {
+            let evict = same_purpose_count
+                .saturating_sub(MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE)
                 .saturating_add(1);
             let mut oldest: Vec<(i64, String)> = g
                 .webauthn_challenges
                 .iter()
-                .map(|(k, v)| (v.expires_at, k.clone()))
+                .filter(|(key, existing)| {
+                    existing.purpose == challenge.purpose && key.as_str() != challenge.challenge
+                })
+                .map(|(key, existing)| (existing.expires_at, key.clone()))
                 .collect();
             oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             for (_, key) in oldest.into_iter().take(evict) {
@@ -411,11 +420,41 @@ impl StateStore for InMemoryState {
         Ok(true)
     }
 
+    async fn check_rate_limit(
+        &self,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        Ok(g.rate_limiter.check(key, limit, window_secs, now_unix))
+    }
+
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
     ) -> Result<bool, Error> {
+        let outcome = self
+            .delete_passkey_for_email_with_policy(
+                credential_id,
+                email,
+                PasskeyDeletionPolicy::AllowLast,
+            )
+            .await?;
+        Ok(outcome == DeletePasskeyOutcome::Deleted)
+    }
+
+    async fn delete_passkey_for_email_with_policy(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
         let mut g = self
             .inner
             .write()
@@ -425,9 +464,23 @@ impl StateStore for InMemoryState {
             .get(credential_id)
             .is_some_and(|pk| pk.email.eq_ignore_ascii_case(email));
         if !owns {
-            return Ok(false);
+            return Ok(DeletePasskeyOutcome::NotFound);
         }
-        Ok(g.passkeys.remove(credential_id).is_some())
+        if policy == PasskeyDeletionPolicy::KeepAtLeastOne {
+            let owned_count = g
+                .passkeys
+                .values()
+                .filter(|pk| pk.email.eq_ignore_ascii_case(email))
+                .count();
+            if owned_count <= 1 {
+                return Ok(DeletePasskeyOutcome::LastPasskeyBlocked);
+            }
+        }
+        Ok(if g.passkeys.remove(credential_id).is_some() {
+            DeletePasskeyOutcome::Deleted
+        } else {
+            DeletePasskeyOutcome::NotFound
+        })
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {
@@ -479,5 +532,66 @@ impl StateStore for InMemoryState {
             .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
         g.kv.remove(slug);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::passkey::{PURPOSE_LOGIN, PURPOSE_REGISTER};
+
+    #[tokio::test]
+    async fn webauthn_challenge_eviction_is_partitioned_by_purpose() {
+        let state = InMemoryState::new();
+        let now = 1_700_000_000;
+
+        state
+            .put_webauthn_challenge(
+                &WebAuthnChallenge {
+                    challenge: "reg-active-1".to_string(),
+                    email: Some("admin@example.com".to_string()),
+                    purpose: PURPOSE_REGISTER.to_string(),
+                    expires_at: now + 300,
+                },
+                now,
+            )
+            .await
+            .expect("put register challenge");
+
+        let overflow = MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE + 25;
+        for idx in 0..overflow {
+            state
+                .put_webauthn_challenge(
+                    &WebAuthnChallenge {
+                        challenge: format!("login-{idx:05}"),
+                        email: None,
+                        purpose: PURPOSE_LOGIN.to_string(),
+                        expires_at: now + 300 + i64::try_from(idx).expect("idx"),
+                    },
+                    now,
+                )
+                .await
+                .expect("put login challenge");
+        }
+
+        let reg = state
+            .consume_webauthn_challenge("reg-active-1", PURPOSE_REGISTER, now)
+            .await
+            .expect("consume register challenge");
+        assert!(reg.is_some());
+
+        let oldest = state
+            .consume_webauthn_challenge("login-00000", PURPOSE_LOGIN, now)
+            .await
+            .expect("consume oldest login challenge");
+        assert!(oldest.is_none());
+
+        let newest_id = format!("login-{:05}", overflow - 1);
+        let newest = state
+            .consume_webauthn_challenge(&newest_id, PURPOSE_LOGIN, now)
+            .await
+            .expect("consume newest login challenge");
+        assert!(newest.is_some());
     }
 }
