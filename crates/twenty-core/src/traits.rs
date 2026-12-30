@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::types::{
-    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, OAuthCodeRecord, PasskeyDeletionPolicy,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use crate::validate::{BlobKey, Email, Slug};
 
@@ -70,11 +71,20 @@ pub trait StateStore {
         credential_id: &str,
         sign_count: u32,
     ) -> Result<bool, Error>;
+    async fn check_rate_limit(
+        &self,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error>;
+
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
-    ) -> Result<bool, Error>;
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error>;
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;

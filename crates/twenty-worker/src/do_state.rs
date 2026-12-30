@@ -3,8 +3,9 @@ use std::fmt;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use twenty_core::{
-    Artifact, Email, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, Slug, StateStore,
-    TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Email, Error, MemberRecord, OAuthCodeRecord,
+    PasskeyDeletionPolicy, PasskeyRecord, RateLimitDecision, Slug, StateStore, TokenRecord,
+    WebAuthnChallenge,
 };
 use wasm_bindgen::JsValue;
 use worker::send::SendWrapper;
@@ -106,6 +107,16 @@ struct AuthGetPasskeyResponse {
 #[derive(Debug, Deserialize)]
 struct AuthListPasskeysResponse {
     passkeys: Vec<PasskeyRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthRateLimitCheckResponse {
+    decision: RateLimitDecision,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthDeletePasskeyResponse {
+    outcome: DeletePasskeyOutcome,
 }
 
 #[derive(Debug, Deserialize)]
@@ -584,20 +595,54 @@ impl StateStore for DoStateStore {
         Ok(parsed.updated)
     }
 
+    async fn check_rate_limit(
+        &self,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error> {
+        let url = format!("{DO_BASE_URL}/auth/rate-limit/check");
+        let req = build_json_request(
+            Method::Post,
+            &url,
+            &json!({
+                "key": key,
+                "limit": limit,
+                "window_secs": window_secs,
+                "now_unix": now_unix,
+            }),
+        )?;
+        let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
+        let parsed: AuthRateLimitCheckResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            Error::Storage(format!("failed to decode DO rate limit check: {err}"))
+        })?;
+        Ok(parsed.decision)
+    }
+
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
-    ) -> Result<bool, Error> {
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
+        let require_remaining = match policy {
+            PasskeyDeletionPolicy::KeepAtLeastOne => "true",
+            PasskeyDeletionPolicy::AllowLast => "false",
+        };
         let url = build_url_with_query(
             &format!("{DO_BASE_URL}/auth/passkeys/delete"),
-            &[("credential_id", credential_id), ("email", email)],
+            &[
+                ("credential_id", credential_id),
+                ("email", email),
+                ("require_remaining", require_remaining),
+            ],
         )?;
         let req = build_empty_request(Method::Delete, &url)?;
         let bytes = self.send_do_request(AUTH_DO_NAME, req).await?;
-        let parsed: KvDeleteResponse = serde_json::from_slice(&bytes)
+        let parsed: AuthDeletePasskeyResponse = serde_json::from_slice(&bytes)
             .map_err(|err| Error::Storage(format!("failed to decode DO passkey delete: {err}")))?;
-        Ok(parsed.deleted)
+        Ok(parsed.outcome)
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {

@@ -242,6 +242,30 @@ impl ServiceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitDecision {
+    Allowed,
+    Denied { retry_after_secs: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyDeletionPolicy {
+    /// Block deleting the account's final passkey because no fallback login is available.
+    KeepAtLeastOne,
+    /// Allow deleting the final passkey because an active fallback login exists.
+    AllowLast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletePasskeyOutcome {
+    Deleted,
+    NotFound,
+    LastPasskeyBlocked,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid input: {0}")]
@@ -252,8 +276,15 @@ pub enum Error {
     Forbidden(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("payload too large: {size} bytes exceeds limit of {max} bytes")]
     PayloadTooLarge { size: u64, max: u64 },
+    #[error("too many requests: {message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_secs: u64,
+    },
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("storage error: {0}")]
@@ -267,7 +298,9 @@ impl Error {
             Self::Unauthorized(_) => 401,
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
+            Self::Conflict(_) => 409,
             Self::PayloadTooLarge { .. } => 413,
+            Self::TooManyRequests { .. } => 429,
             Self::InvalidConfig(_) | Self::Storage(_) => 500,
         }
     }

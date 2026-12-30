@@ -1357,8 +1357,8 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Admin deletes own passkey -> /api/me returns mfa_enrolled = false again.
-    let (status, headers, body) = send_json(
+    // Without magic-link fallback, deleting the admin's last passkey must be blocked (409 Conflict).
+    let (status, _, _) = send_json(
         &router,
         Method::DELETE,
         root_host,
@@ -1367,20 +1367,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
-    assert_eq!(
-        serde_json::from_slice::<JsonValue>(&body)
-            .expect("json")
-            .get("deleted")
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(status, StatusCode::CONFLICT);
     let (_, _, body) = send_json(
         &router,
         Method::GET,
@@ -1395,7 +1382,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
             .expect("json")
             .get("mfa_enrolled")
             .and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
 }
 
@@ -1502,4 +1489,279 @@ async fn passkey_management_rejects_bearer_tokens() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+async fn enroll_test_passkey(
+    router: &axum::Router,
+    base_domain: &str,
+    root_host: &str,
+    cookie: &str,
+    cred_id: &[u8],
+    key_byte: u8,
+) -> String {
+    let origin = format!("https://{root_host}");
+    let (_, _, body) = send_json(
+        router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/options",
+        Some(cookie),
+        None,
+    )
+    .await;
+    let challenge = serde_json::from_slice::<JsonValue>(&body)
+        .expect("json")
+        .get("challenge")
+        .and_then(JsonValue::as_str)
+        .expect("challenge")
+        .to_string();
+    let key = p256::ecdsa::SigningKey::from_slice(&[key_byte; 32]).expect("key");
+    let cred_b64 = URL_SAFE_NO_PAD.encode(cred_id);
+    let client_data = URL_SAFE_NO_PAD.encode(
+        json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": origin,
+        })
+        .to_string(),
+    );
+    let att = build_test_attestation(base_domain, 0x45, 0, cred_id, &key);
+    let (status, _, _) = send_json(
+        router,
+        Method::POST,
+        root_host,
+        "/api/auth/passkey/register/verify",
+        Some(cookie),
+        Some(json!({
+            "id": cred_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": client_data,
+                "attestationObject": att,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    cred_b64
+}
+
+#[tokio::test]
+async fn passkey_delete_guards_last_passkey_without_working_fallback() {
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+    let admin_email = Email::try_from(ADMIN_EMAIL).expect("admin email");
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_cookie(&secret, &admin_email, now.load(Ordering::Relaxed) + 3600)
+            .expect("cookie")
+    );
+
+    let make_service = || {
+        let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+        Arc::new(
+            Twenty::new(
+                config,
+                Arc::new(InMemoryAssets::new()),
+                Arc::new(InMemoryState::new()),
+                Arc::clone(&clock),
+            )
+            .expect("service")
+            .with_admins(vec![admin_email.clone()]),
+        )
+    };
+
+    // Case 1: magic_link enabled without mailer -> still no deliverable fallback login.
+    let no_mailer_opts = HttpOptions::new().with_magic_link(MagicLinkConfig {
+        signing_secret: secret.clone(),
+        base_url: format!("https://{root_host}"),
+        token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+        session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+    });
+    let router_no_mailer = build_router(make_service(), no_mailer_opts);
+    let cred1 = enroll_test_passkey(
+        &router_no_mailer,
+        base_domain,
+        root_host,
+        &cookie,
+        b"cred-one",
+        0x31,
+    )
+    .await;
+    let (status, _, _) = send_json(
+        &router_no_mailer,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred1}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Enrolling a second passkey allows deleting one, then blocks deleting the remaining one.
+    let cred2 = enroll_test_passkey(
+        &router_no_mailer,
+        base_domain,
+        root_host,
+        &cookie,
+        b"cred-two",
+        0x32,
+    )
+    .await;
+    let cred1_path = format!("/api/auth/passkeys/{cred1}");
+    let cred2_path = format!("/api/auth/passkeys/{cred2}");
+    let (res1, res2) = tokio::join!(
+        send_json(
+            &router_no_mailer,
+            Method::DELETE,
+            root_host,
+            &cred1_path,
+            Some(&cookie),
+            None,
+        ),
+        send_json(
+            &router_no_mailer,
+            Method::DELETE,
+            root_host,
+            &cred2_path,
+            Some(&cookie),
+            None,
+        ),
+    );
+    let mut statuses = [res1.0, res2.0];
+    statuses.sort_by_key(StatusCode::as_u16);
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    // Case 2: magic_link + mailer configured -> deleting the last passkey succeeds.
+    let mailer: MailSender = Arc::new(|_, _, _| Box::pin(async { Ok(()) }));
+    let fallback_opts = HttpOptions::new()
+        .with_magic_link(MagicLinkConfig {
+            signing_secret: secret.clone(),
+            base_url: format!("https://{root_host}"),
+            token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+        })
+        .with_mailer(mailer);
+    let router_with_fallback = build_router(make_service(), fallback_opts);
+    let cred_last = enroll_test_passkey(
+        &router_with_fallback,
+        base_domain,
+        root_host,
+        &cookie,
+        b"cred-last",
+        0x33,
+    )
+    .await;
+    let (status, headers, body) = send_json(
+        &router_with_fallback,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred_last}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn passkey_login_options_rate_limits_per_client_and_across_service_instances() {
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let assets: twenty_core::DynAssetStore = Arc::new(InMemoryAssets::new());
+    let state: twenty_core::DynStateStore = Arc::new(InMemoryState::new());
+    let secret = SecretString::new(SECRET).expect("secret");
+    let base_domain = "example.com";
+    let root_host = "portal.example.com";
+
+    let build_fresh_router = || {
+        let config = ServiceConfig::new(base_domain, secret.clone()).with_root_host(root_host);
+        let service = Twenty::new(
+            config,
+            Arc::clone(&assets),
+            Arc::clone(&state),
+            Arc::clone(&clock),
+        )
+        .expect("service");
+        build_router(Arc::new(service), HttpOptions::new())
+    };
+
+    // Simulate Cloudflare Workers constructing a fresh Twenty instance on every request.
+    for _ in 0..30 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/passkey/login/options")
+            .header(header::HOST, root_host)
+            .header("cf-connecting-ip", "203.0.113.10")
+            .body(Body::empty())
+            .expect("req");
+        let resp = build_fresh_router().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 31st request from the same client is rejected with 429 + Retry-After + no-store.
+    let denied_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/passkey/login/options")
+        .header(header::HOST, root_host)
+        .header("cf-connecting-ip", "203.0.113.10")
+        .body(Body::empty())
+        .expect("req");
+    let denied_resp = build_fresh_router()
+        .oneshot(denied_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(denied_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(denied_resp.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        denied_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Invalid cf-connecting-ip falls back to "unknown" instead of spoofable x-forwarded-for.
+    let other_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/passkey/login/options")
+        .header(header::HOST, root_host)
+        .header("cf-connecting-ip", "198.51.100.7")
+        .body(Body::empty())
+        .expect("req");
+    let other_resp = build_fresh_router()
+        .oneshot(other_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(other_resp.status(), StatusCode::OK);
+
+    // Advancing clock past the 60s window allows client 203.0.113.10 again.
+    now.fetch_add(60, Ordering::Relaxed);
+    let recovered_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/passkey/login/options")
+        .header(header::HOST, root_host)
+        .header("cf-connecting-ip", "203.0.113.10")
+        .body(Body::empty())
+        .expect("req");
+    let recovered_resp = build_fresh_router()
+        .oneshot(recovered_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(recovered_resp.status(), StatusCode::OK);
 }

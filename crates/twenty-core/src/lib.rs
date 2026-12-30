@@ -9,6 +9,7 @@ pub mod fs;
 pub mod http;
 pub mod memory;
 pub mod passkey;
+mod rate_limit;
 pub mod security_headers;
 pub mod service;
 pub mod traits;
@@ -45,9 +46,10 @@ pub use service::{
 };
 pub use traits::{AssetStore, ClockFn, DynAssetStore, DynStateStore, StateStore};
 pub use types::{
-    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, PasskeyRecord,
-    Principal, PrincipalInfo, PublishAsset, PublishRequest, PublishResponse, ServeResponse,
-    ServiceConfig, SignedLinkResponse, SignedQuery, TokenRecord, Visibility, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, MintedToken, OAuthCodeRecord,
+    OAuthTokenResponse, PasskeyDeletionPolicy, PasskeyRecord, Principal, PrincipalInfo,
+    PublishAsset, PublishRequest, PublishResponse, RateLimitDecision, ServeResponse, ServiceConfig,
+    SignedLinkResponse, SignedQuery, TokenRecord, Visibility, WebAuthnChallenge,
     DEFAULT_MAX_UPLOAD_BYTES,
 };
 pub use validate::{

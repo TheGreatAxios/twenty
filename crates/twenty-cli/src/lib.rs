@@ -23,11 +23,20 @@ pub(crate) fn to_squelch_error(err: Error) -> SquelchError {
         Error::Unauthorized(msg) => SquelchError::new("UNAUTHORIZED", msg).with_exit_code(3),
         Error::Forbidden(msg) => SquelchError::new("FORBIDDEN", msg).with_exit_code(4),
         Error::NotFound(msg) => SquelchError::new("NOT_FOUND", msg).with_exit_code(5),
+        Error::Conflict(msg) => SquelchError::new("CONFLICT", msg).with_exit_code(6),
         Error::PayloadTooLarge { size, max } => SquelchError::new(
             "PAYLOAD_TOO_LARGE",
             format!("payload size {size} bytes exceeds maximum {max} bytes"),
         )
         .with_exit_code(2),
+        Error::TooManyRequests {
+            message,
+            retry_after_secs,
+        } => SquelchError::new(
+            "TOO_MANY_REQUESTS",
+            format!("{message} (retry after {retry_after_secs}s)"),
+        )
+        .with_exit_code(7),
         Error::Storage(msg) => SquelchError::new("API_ERROR", msg).with_exit_code(1),
     }
 }

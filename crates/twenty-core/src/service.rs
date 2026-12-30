@@ -21,11 +21,13 @@ use crate::passkey::{
     verify_login_assertion, verify_registration_attestation, PasskeySummary, PURPOSE_LOGIN,
     PURPOSE_REGISTER, WEBAUTHN_CHALLENGE_TTL_SECS,
 };
+use crate::rate_limit::{PASSKEY_LOGIN_RATE_LIMIT_REQUESTS, PASSKEY_LOGIN_RATE_LIMIT_WINDOW_SECS};
 use crate::security_headers::{build_security_headers, validate_security_headers_policy};
 use crate::traits::{ClockFn, DynAssetStore, DynStateStore};
 use crate::types::{
-    Artifact, Error, MemberRecord, MintedToken, OAuthCodeRecord, OAuthTokenResponse, PasskeyRecord,
-    Principal, PrincipalInfo, PublishRequest, PublishResponse, ServeResponse, ServiceConfig,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, MintedToken, OAuthCodeRecord,
+    OAuthTokenResponse, PasskeyDeletionPolicy, PasskeyRecord, Principal, PrincipalInfo,
+    PublishRequest, PublishResponse, RateLimitDecision, ServeResponse, ServiceConfig,
     SignedLinkResponse, SignedQuery, TokenRecord, Visibility, WebAuthnChallenge,
 };
 use crate::validate::{
@@ -852,6 +854,16 @@ impl Twenty {
         headers: &[(String, String)],
         credential_id: &str,
     ) -> Result<bool, Error> {
+        self.delete_passkey_with_fallback(headers, credential_id, false)
+            .await
+    }
+
+    pub async fn delete_passkey_with_fallback(
+        &self,
+        headers: &[(String, String)],
+        credential_id: &str,
+        has_fallback_login: bool,
+    ) -> Result<bool, Error> {
         let email = self
             .require_session_email(headers, "delete passkey")
             .await?;
@@ -861,9 +873,22 @@ impl Twenty {
                 "credential_id must not be empty".to_string(),
             ));
         }
-        self.state
-            .delete_passkey_for_email(trimmed, email.as_str())
-            .await
+        let policy = if has_fallback_login {
+            PasskeyDeletionPolicy::AllowLast
+        } else {
+            PasskeyDeletionPolicy::KeepAtLeastOne
+        };
+        match self
+            .state
+            .delete_passkey_for_email(trimmed, email.as_str(), policy)
+            .await?
+        {
+            DeletePasskeyOutcome::Deleted => Ok(true),
+            DeletePasskeyOutcome::NotFound => Ok(false),
+            DeletePasskeyOutcome::LastPasskeyBlocked => Err(Error::Conflict(
+                "cannot delete the last passkey without a fallback login method".to_string(),
+            )),
+        }
     }
 
     pub async fn passkey_register_options(
@@ -999,7 +1024,36 @@ impl Twenty {
     }
 
     pub async fn passkey_login_options(&self) -> Result<JsonValue, Error> {
+        self.passkey_login_options_for_client("unknown").await
+    }
+
+    pub async fn passkey_login_options_for_client(
+        &self,
+        client_key: &str,
+    ) -> Result<JsonValue, Error> {
         let now = self.now_unix();
+        let trimmed_key = client_key.trim();
+        let normalized_key = if trimmed_key.is_empty() {
+            "unknown"
+        } else {
+            trimmed_key
+        };
+        let bucket_key = format!("passkey_login:{normalized_key}");
+        let decision = self
+            .state
+            .check_rate_limit(
+                &bucket_key,
+                PASSKEY_LOGIN_RATE_LIMIT_REQUESTS,
+                PASSKEY_LOGIN_RATE_LIMIT_WINDOW_SECS,
+                now,
+            )
+            .await?;
+        if let RateLimitDecision::Denied { retry_after_secs } = decision {
+            return Err(Error::TooManyRequests {
+                message: "too many passkey login option requests".to_string(),
+                retry_after_secs,
+            });
+        }
         let expires_at = now
             .checked_add(WEBAUTHN_CHALLENGE_TTL_SECS)
             .ok_or_else(|| Error::InvalidConfig("challenge expiration overflow".to_string()))?;
