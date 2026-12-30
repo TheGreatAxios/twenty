@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::types::{
-    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, OAuthCodeRecord, PasskeyDeletionPolicy,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use crate::validate::{BlobKey, Email, Slug};
 
@@ -70,11 +71,55 @@ pub trait StateStore {
         credential_id: &str,
         sign_count: u32,
     ) -> Result<bool, Error>;
+    /// Deletes a passkey while preventing removal of an account's final passkey.
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
     ) -> Result<bool, Error>;
+
+    /// Deletes a passkey according to the account's fallback-login policy.
+    async fn delete_passkey_for_email_with_policy(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
+        let owned = self.list_passkeys_for_email(email).await?;
+        if !owned
+            .iter()
+            .any(|passkey| passkey.credential_id == credential_id)
+        {
+            return Ok(DeletePasskeyOutcome::NotFound);
+        }
+        if policy == PasskeyDeletionPolicy::KeepAtLeastOne && owned.len() <= 1 {
+            return Ok(DeletePasskeyOutcome::LastPasskeyBlocked);
+        }
+        if self.delete_passkey_for_email(credential_id, email).await? {
+            Ok(DeletePasskeyOutcome::Deleted)
+        } else {
+            Ok(DeletePasskeyOutcome::NotFound)
+        }
+    }
+
+    async fn check_rate_limit(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error> {
+        let _ = now_unix;
+        if bucket.trim().is_empty() || key.trim().is_empty() || limit == 0 || window_secs <= 0 {
+            return Err(Error::InvalidInput(
+                "invalid rate limit parameters".to_string(),
+            ));
+        }
+        Err(Error::Storage(
+            "state store does not support rate limiting".to_string(),
+        ))
+    }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;

@@ -6,13 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value as JsonValue;
 
+use crate::passkey::webauthn_challenge_quota;
+use crate::rate_limit::FixedWindowRateLimiter;
 use crate::traits::{AssetStore, ClockFn, StateStore};
 use crate::types::{
-    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, OAuthCodeRecord, PasskeyDeletionPolicy,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use crate::validate::{BlobKey, Email, Slug};
-
-const MAX_WEBAUTHN_CHALLENGES: usize = 10_000;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_methods)]
@@ -109,6 +110,7 @@ struct StateInner {
     oauth_codes: BTreeMap<String, OAuthCodeRecord>,
     passkeys: BTreeMap<String, PasskeyRecord>,
     webauthn_challenges: BTreeMap<String, WebAuthnChallenge>,
+    rate_limiter: FixedWindowRateLimiter,
     kv: BTreeMap<String, BTreeMap<String, JsonValue>>,
 }
 
@@ -304,28 +306,43 @@ impl StateStore for InMemoryState {
         challenge: &WebAuthnChallenge,
         now_unix: i64,
     ) -> Result<(), Error> {
+        let Some(max_for_purpose) = webauthn_challenge_quota(&challenge.purpose) else {
+            return Err(Error::InvalidInput(
+                "unsupported webauthn challenge purpose".to_string(),
+            ));
+        };
         let mut g = self
             .inner
             .write()
             .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
         g.webauthn_challenges
             .retain(|_, existing| existing.expires_at > now_unix);
-        if g.webauthn_challenges.len() >= MAX_WEBAUTHN_CHALLENGES
-            && !g.webauthn_challenges.contains_key(&challenge.challenge)
-        {
-            let evict = g
+        if let Some(existing) = g.webauthn_challenges.get(&challenge.challenge) {
+            if existing.purpose != challenge.purpose {
+                return Err(Error::Conflict(
+                    "challenge collides with a different purpose".to_string(),
+                ));
+            }
+        } else {
+            let purpose_count = g
                 .webauthn_challenges
-                .len()
-                .saturating_sub(MAX_WEBAUTHN_CHALLENGES)
-                .saturating_add(1);
-            let mut oldest: Vec<(i64, String)> = g
-                .webauthn_challenges
-                .iter()
-                .map(|(k, v)| (v.expires_at, k.clone()))
-                .collect();
-            oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, key) in oldest.into_iter().take(evict) {
-                g.webauthn_challenges.remove(&key);
+                .values()
+                .filter(|existing| existing.purpose == challenge.purpose)
+                .count();
+            if purpose_count >= max_for_purpose {
+                let evict = purpose_count
+                    .saturating_sub(max_for_purpose)
+                    .saturating_add(1);
+                let mut oldest: Vec<(i64, String)> = g
+                    .webauthn_challenges
+                    .iter()
+                    .filter(|(_, v)| v.purpose == challenge.purpose)
+                    .map(|(k, v)| (v.expires_at, k.clone()))
+                    .collect();
+                oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, key) in oldest.into_iter().take(evict) {
+                    g.webauthn_challenges.remove(&key);
+                }
             }
         }
         g.webauthn_challenges
@@ -411,11 +428,49 @@ impl StateStore for InMemoryState {
         Ok(true)
     }
 
+    async fn check_rate_limit(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| Error::Storage("state lock poisoned".to_string()))?;
+        g.rate_limiter
+            .check(bucket, key, limit, window_secs, now_unix)
+    }
+
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
     ) -> Result<bool, Error> {
+        match self
+            .delete_passkey_for_email_with_policy(
+                credential_id,
+                email,
+                PasskeyDeletionPolicy::KeepAtLeastOne,
+            )
+            .await?
+        {
+            DeletePasskeyOutcome::Deleted => Ok(true),
+            DeletePasskeyOutcome::NotFound => Ok(false),
+            DeletePasskeyOutcome::LastPasskeyBlocked => Err(Error::Conflict(
+                "cannot delete the last passkey without a fallback login method".to_string(),
+            )),
+        }
+    }
+
+    async fn delete_passkey_for_email_with_policy(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error> {
         let mut g = self
             .inner
             .write()
@@ -425,9 +480,23 @@ impl StateStore for InMemoryState {
             .get(credential_id)
             .is_some_and(|pk| pk.email.eq_ignore_ascii_case(email));
         if !owns {
-            return Ok(false);
+            return Ok(DeletePasskeyOutcome::NotFound);
         }
-        Ok(g.passkeys.remove(credential_id).is_some())
+        if policy == PasskeyDeletionPolicy::KeepAtLeastOne {
+            let count = g
+                .passkeys
+                .values()
+                .filter(|pk| pk.email.eq_ignore_ascii_case(email))
+                .count();
+            if count <= 1 {
+                return Ok(DeletePasskeyOutcome::LastPasskeyBlocked);
+            }
+        }
+        Ok(if g.passkeys.remove(credential_id).is_some() {
+            DeletePasskeyOutcome::Deleted
+        } else {
+            DeletePasskeyOutcome::NotFound
+        })
     }
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error> {

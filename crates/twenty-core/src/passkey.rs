@@ -14,6 +14,18 @@ use crate::types::Error;
 pub const WEBAUTHN_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 pub const PURPOSE_REGISTER: &str = "register";
 pub const PURPOSE_LOGIN: &str = "login";
+pub const MAX_WEBAUTHN_REGISTER_CHALLENGES: usize = 5_000;
+pub const MAX_WEBAUTHN_LOGIN_CHALLENGES: usize = 5_000;
+
+/// Returns the per-purpose maximum number of active WebAuthn challenges.
+/// Returns `None` for unknown purposes so callers fail closed.
+pub fn webauthn_challenge_quota(purpose: &str) -> Option<usize> {
+    match purpose {
+        PURPOSE_REGISTER => Some(MAX_WEBAUTHN_REGISTER_CHALLENGES),
+        PURPOSE_LOGIN => Some(MAX_WEBAUTHN_LOGIN_CHALLENGES),
+        _ => None,
+    }
+}
 
 const FLAG_UP: u8 = 0x01;
 const FLAG_UV: u8 = 0x04;
