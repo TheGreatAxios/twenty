@@ -590,27 +590,6 @@ impl StateStore for DoStateStore {
         Ok(parsed.updated)
     }
 
-    async fn delete_passkey_for_email(
-        &self,
-        credential_id: &str,
-        email: &str,
-    ) -> Result<bool, Error> {
-        match self
-            .delete_passkey_for_email_with_policy(
-                credential_id,
-                email,
-                PasskeyDeletionPolicy::KeepAtLeastOne,
-            )
-            .await?
-        {
-            DeletePasskeyOutcome::Deleted => Ok(true),
-            DeletePasskeyOutcome::NotFound => Ok(false),
-            DeletePasskeyOutcome::LastPasskeyBlocked => Err(Error::Conflict(
-                "cannot delete the last passkey without a fallback login method".to_string(),
-            )),
-        }
-    }
-
     async fn delete_passkey_for_email_with_policy(
         &self,
         credential_id: &str,

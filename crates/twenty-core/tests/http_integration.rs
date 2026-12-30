@@ -17,9 +17,9 @@ use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use twenty_core::{
-    build_router, fixed_clock, sign_session_cookie, AssetPath, Email, HttpOptions, InMemoryAssets,
-    InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest, SecretString,
-    ServiceConfig, Slug, StateStore, Twenty, Visibility, WebAuthnChallenge,
+    build_router, fixed_clock, sign_session_cookie, AssetPath, ClientIpSource, Email, HttpOptions,
+    InMemoryAssets, InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest,
+    SecretString, ServiceConfig, Slug, StateStore, Twenty, Visibility, WebAuthnChallenge,
     DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS, MAX_WEBAUTHN_LOGIN_CHALLENGES, PURPOSE_LOGIN,
     PURPOSE_REGISTER, SESSION_COOKIE_NAME,
 };
@@ -1525,7 +1525,10 @@ async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
         clock,
     )
     .expect("service");
-    let router = build_router(Arc::new(service), HttpOptions::new());
+    let router = build_router(
+        Arc::new(service),
+        HttpOptions::new().with_client_ip_source(ClientIpSource::XForwardedFor),
+    );
 
     // Missing IP header fails closed (no shared "unknown" bucket).
     let (status, _, _) = send_json(
@@ -1534,6 +1537,150 @@ async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
         "portal.example.com",
         "/api/auth/passkey/login/options",
         None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // CF-Connecting-IP is ignored in reverse-proxy mode and cannot supply a client identity.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("cf-connecting-ip", "203.0.113.50")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Malformed rightmost X-Forwarded-For hop fails closed even when CF-Connecting-IP is valid.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "203.0.113.50"),
+            ("x-forwarded-for", "203.0.113.42, not-an-ip"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Rotating both the left-side X-Forwarded-For hop and CF-Connecting-IP cannot evade the
+    // rightmost X-Forwarded-For bucket.
+    for idx in 0..20 {
+        let xff = format!("198.51.100.{idx}, 203.0.113.42");
+        let cf = format!("192.0.2.{idx}");
+        let (status, _, _) = send_json_with_headers(
+            &router,
+            Method::POST,
+            "portal.example.com",
+            "/api/auth/passkey/login/options",
+            None,
+            &[("x-forwarded-for", &xff), ("cf-connecting-ip", &cf)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "request {idx} should succeed");
+    }
+
+    // 21st request with fresh spoofed left hop and CF-Connecting-IP is rate-limited.
+    let (status, headers, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("x-forwarded-for", "192.0.2.99, 203.0.113.42"),
+            ("cf-connecting-ip", "198.51.100.99"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+
+    // IPv4-mapped IPv6 rightmost hop shares the same canonical bucket.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "203.0.113.200"),
+            ("x-forwarded-for", "192.0.2.1, ::ffff:203.0.113.42"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct client IP is unaffected.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.99")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Advancing the clock past the window resets the bucket.
+    now.fetch_add(60, Ordering::Relaxed);
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.42")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_login_options_cloudflare_mode_ignores_xff() {
+    let (_now, clock) = fixed_clock(1_700_000_000);
+    let config = ServiceConfig::new("example.com", SecretString::new(SECRET).expect("secret"))
+        .with_root_host("portal.example.com");
+    let service = Twenty::new(
+        config,
+        Arc::new(InMemoryAssets::new()),
+        Arc::new(InMemoryState::new()),
+        clock,
+    )
+    .expect("service");
+    let router = build_router(
+        Arc::new(service),
+        HttpOptions::new().with_client_ip_source(ClientIpSource::Cloudflare),
+    );
+
+    // Cloudflare mode ignores X-Forwarded-For and fails closed when CF-Connecting-IP is missing.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.50")],
         None,
     )
     .await;
@@ -1555,43 +1702,25 @@ async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Varying the left-side spoofed X-Forwarded-For hop cannot evade the rightmost hop bucket.
+    // Rotating X-Forwarded-For cannot evade the trusted CF-Connecting-IP bucket.
     for idx in 0..20 {
-        let xff = format!("198.51.100.{idx}, 203.0.113.42");
+        let xff = format!("198.51.100.{idx}, 192.0.2.{idx}");
         let (status, _, _) = send_json_with_headers(
             &router,
             Method::POST,
             "portal.example.com",
             "/api/auth/passkey/login/options",
             None,
-            &[("x-forwarded-for", &xff)],
+            &[
+                ("cf-connecting-ip", "203.0.113.42"),
+                ("x-forwarded-for", &xff),
+            ],
             None,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "request {idx} should succeed");
     }
 
-    // 21st request with a fresh spoofed left hop is rate-limited.
-    let (status, headers, _) = send_json_with_headers(
-        &router,
-        Method::POST,
-        "portal.example.com",
-        "/api/auth/passkey/login/options",
-        None,
-        &[("x-forwarded-for", "192.0.2.99, 203.0.113.42")],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
-    assert!(headers.get(header::RETRY_AFTER).is_some());
-
-    // IPv4-mapped IPv6 CF-Connecting-IP shares the same canonical bucket.
     let (status, _, _) = send_json_with_headers(
         &router,
         Method::POST,
@@ -1600,14 +1729,14 @@ async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
         None,
         &[
             ("cf-connecting-ip", "::ffff:203.0.113.42"),
-            ("x-forwarded-for", "192.0.2.1"),
+            ("x-forwarded-for", "192.0.2.200"),
         ],
         None,
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 
-    // Distinct client IP is unaffected.
+    // Distinct edge IP is unaffected.
     let (status, _, _) = send_json_with_headers(
         &router,
         Method::POST,
@@ -1615,20 +1744,6 @@ async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
         "/api/auth/passkey/login/options",
         None,
         &[("cf-connecting-ip", "203.0.113.99")],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Advancing the clock past the window resets the bucket.
-    now.fetch_add(60, Ordering::Relaxed);
-    let (status, _, _) = send_json_with_headers(
-        &router,
-        Method::POST,
-        "portal.example.com",
-        "/api/auth/passkey/login/options",
-        None,
-        &[("cf-connecting-ip", "203.0.113.42")],
         None,
     )
     .await;

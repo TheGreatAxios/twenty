@@ -33,7 +33,8 @@ pub use fs::{
 };
 pub use http::{
     build_router, extract_normalized_host, normalize_host, parse_protected_prefixes,
-    path_matches_protected_prefixes, percent_decode_form, percent_encode, HttpOptions,
+    path_matches_protected_prefixes, percent_decode_form, percent_encode, ClientIpSource,
+    HttpOptions,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use memory::system_clock;

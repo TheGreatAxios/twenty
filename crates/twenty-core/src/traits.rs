@@ -71,37 +71,37 @@ pub trait StateStore {
         credential_id: &str,
         sign_count: u32,
     ) -> Result<bool, Error>;
-    /// Deletes a passkey while preventing removal of an account's final passkey.
-    async fn delete_passkey_for_email(
-        &self,
-        credential_id: &str,
-        email: &str,
-    ) -> Result<bool, Error>;
-
-    /// Deletes a passkey according to the account's fallback-login policy.
+    /// Atomically deletes a passkey according to the account's fallback-login policy.
     async fn delete_passkey_for_email_with_policy(
         &self,
         credential_id: &str,
         email: &str,
         policy: PasskeyDeletionPolicy,
-    ) -> Result<DeletePasskeyOutcome, Error> {
-        let owned = self.list_passkeys_for_email(email).await?;
-        if !owned
-            .iter()
-            .any(|passkey| passkey.credential_id == credential_id)
+    ) -> Result<DeletePasskeyOutcome, Error>;
+
+    /// Deletes a passkey while preventing removal of an account's final passkey.
+    async fn delete_passkey_for_email(
+        &self,
+        credential_id: &str,
+        email: &str,
+    ) -> Result<bool, Error> {
+        match self
+            .delete_passkey_for_email_with_policy(
+                credential_id,
+                email,
+                PasskeyDeletionPolicy::KeepAtLeastOne,
+            )
+            .await?
         {
-            return Ok(DeletePasskeyOutcome::NotFound);
-        }
-        if policy == PasskeyDeletionPolicy::KeepAtLeastOne && owned.len() <= 1 {
-            return Ok(DeletePasskeyOutcome::LastPasskeyBlocked);
-        }
-        if self.delete_passkey_for_email(credential_id, email).await? {
-            Ok(DeletePasskeyOutcome::Deleted)
-        } else {
-            Ok(DeletePasskeyOutcome::NotFound)
+            DeletePasskeyOutcome::Deleted => Ok(true),
+            DeletePasskeyOutcome::NotFound => Ok(false),
+            DeletePasskeyOutcome::LastPasskeyBlocked => Err(Error::Conflict(
+                "cannot delete the last passkey without a fallback login method".to_string(),
+            )),
         }
     }
 
+    /// Atomically checks and increments a fixed-window rate-limit bucket.
     async fn check_rate_limit(
         &self,
         bucket: &str,
@@ -109,17 +109,7 @@ pub trait StateStore {
         limit: u32,
         window_secs: i64,
         now_unix: i64,
-    ) -> Result<RateLimitDecision, Error> {
-        let _ = now_unix;
-        if bucket.trim().is_empty() || key.trim().is_empty() || limit == 0 || window_secs <= 0 {
-            return Err(Error::InvalidInput(
-                "invalid rate limit parameters".to_string(),
-            ));
-        }
-        Err(Error::Storage(
-            "state store does not support rate limiting".to_string(),
-        ))
-    }
+    ) -> Result<RateLimitDecision, Error>;
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;
