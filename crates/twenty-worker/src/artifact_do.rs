@@ -4,7 +4,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use twenty_core::{
-    Artifact, Email, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    webauthn_challenge_quota, Artifact, DeletePasskeyOutcome, Email, MemberRecord, OAuthCodeRecord,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use worker::{
     durable_object, Date, DurableObject, Env, Method, Request, Response, Result, SqlStorageValue,
@@ -15,7 +16,7 @@ const MAX_AUTH_TOKENS_LIST: i64 = 200;
 const MAX_COMPOSITE_KV_KEY_LEN: usize = 256;
 const MAX_KV_BODY_BYTES: usize = 1_048_576;
 const MAX_KV_LIST_LIMIT: i64 = 1000;
-const MAX_WEBAUTHN_CHALLENGES: i64 = 10_000;
+const MAX_RATE_LIMIT_ENTRIES: i64 = 10_000;
 const PRUNE_TOKEN_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +110,22 @@ struct AuthConsumeWebAuthnChallengeRequest {
     challenge: String,
     expected_purpose: String,
     now_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthCheckRateLimitRequest {
+    bucket: String,
+    key: String,
+    limit: u32,
+    window_secs: i64,
+    now_unix: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlRateLimitRow {
+    count: i64,
+    window_start: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +360,9 @@ impl DurableObject for ArtifactDO {
             (Method::Post, "/auth/webauthn/challenges/consume") => {
                 self.handle_auth_consume_webauthn_challenge(&mut req).await
             }
+            (Method::Post, "/auth/rate-limit/check") => {
+                self.handle_auth_check_rate_limit(&mut req).await
+            }
             (Method::Post, "/auth/passkeys/create") => {
                 self.handle_auth_create_passkey(&mut req).await
             }
@@ -436,7 +456,8 @@ impl ArtifactDO {
                 None,
             )?;
         }
-        self.ensure_webauthn_tables()
+        self.ensure_webauthn_tables()?;
+        self.ensure_rate_limit_tables()
     }
 
     fn ensure_webauthn_tables(&self) -> Result<()> {
@@ -467,6 +488,29 @@ impl ArtifactDO {
         )?;
         sql.exec(
             "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expires_at ON webauthn_challenges(expires_at)",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_purpose_expires_at ON webauthn_challenges(purpose, expires_at)",
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn ensure_rate_limit_tables(&self) -> Result<()> {
+        let sql = self.state.storage().sql();
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS rate_limits (
+                bucket TEXT NOT NULL,
+                key TEXT NOT NULL,
+                count INTEGER NOT NULL,
+                window_start INTEGER NOT NULL,
+                PRIMARY KEY (bucket, key)
+            )",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS idx_rate_limits_window_start ON rate_limits(window_start)",
             None,
         )?;
         Ok(())
@@ -958,33 +1002,62 @@ impl ArtifactDO {
             Ok(parsed) => parsed,
             Err(resp) => return Ok(resp),
         };
+        let Some(max_for_purpose) = webauthn_challenge_quota(&body.challenge.purpose) else {
+            return Response::error("unsupported webauthn challenge purpose", 400);
+        };
+        let max_for_purpose_i64 = i64::try_from(max_for_purpose).unwrap_or(i64::MAX);
         self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
         sql.exec(
             "DELETE FROM webauthn_challenges WHERE expires_at <= ?",
             vec![SqlStorageValue::from(body.now_unix)],
         )?;
-        let count_rows: Vec<SqlCountRow> = sql
-            .exec("SELECT COUNT(*) AS count FROM webauthn_challenges", None)?
+        let existing_rows: Vec<SqlWebAuthnChallengeRow> = sql
+            .exec(
+                "SELECT challenge, email, purpose, expires_at
+                 FROM webauthn_challenges WHERE challenge = ? LIMIT 1",
+                vec![SqlStorageValue::from(body.challenge.challenge.clone())],
+            )?
             .to_array()?;
-        let current_count = count_rows.first().map_or(0, |row| row.count);
-        if current_count >= MAX_WEBAUTHN_CHALLENGES {
-            let evict = current_count
-                .saturating_sub(MAX_WEBAUTHN_CHALLENGES)
-                .saturating_add(1);
-            sql.exec(
-                "DELETE FROM webauthn_challenges WHERE challenge IN (
-                    SELECT challenge FROM webauthn_challenges
-                    ORDER BY expires_at ASC, challenge ASC
-                    LIMIT ?
-                )",
-                vec![SqlStorageValue::from(evict)],
-            )?;
+        let already_exists_for_purpose = match existing_rows.first() {
+            Some(existing) if existing.purpose != body.challenge.purpose => {
+                return Response::error("challenge collides with a different purpose", 409);
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !already_exists_for_purpose {
+            let count_rows: Vec<SqlCountRow> = sql
+                .exec(
+                    "SELECT COUNT(*) AS count FROM webauthn_challenges WHERE purpose = ?",
+                    vec![SqlStorageValue::from(body.challenge.purpose.clone())],
+                )?
+                .to_array()?;
+            let current_count = count_rows.first().map_or(0, |row| row.count);
+            if current_count >= max_for_purpose_i64 {
+                let evict = current_count
+                    .saturating_sub(max_for_purpose_i64)
+                    .saturating_add(1);
+                sql.exec(
+                    "DELETE FROM webauthn_challenges WHERE challenge IN (
+                        SELECT challenge FROM webauthn_challenges
+                        WHERE purpose = ?
+                        ORDER BY expires_at ASC, challenge ASC
+                        LIMIT ?
+                    )",
+                    vec![
+                        SqlStorageValue::from(body.challenge.purpose.clone()),
+                        SqlStorageValue::from(evict),
+                    ],
+                )?;
+            }
         }
         sql.exec(
             "INSERT INTO webauthn_challenges (challenge, email, purpose, expires_at)
              VALUES (?, ?, ?, ?)
-             ON CONFLICT(challenge) DO UPDATE SET email = excluded.email, purpose = excluded.purpose, expires_at = excluded.expires_at",
+             ON CONFLICT(challenge) DO UPDATE
+             SET email = excluded.email, purpose = excluded.purpose, expires_at = excluded.expires_at
+             WHERE webauthn_challenges.purpose = excluded.purpose",
             vec![
                 SqlStorageValue::from(body.challenge.challenge),
                 SqlStorageValue::from(body.challenge.email),
@@ -1021,6 +1094,96 @@ impl ArtifactDO {
             _ => None,
         };
         Response::from_json(&json!({ "record": record }))
+    }
+
+    async fn handle_auth_check_rate_limit(&self, req: &mut Request) -> Result<Response> {
+        let body: AuthCheckRateLimitRequest = match read_json_body(req).await? {
+            Ok(parsed) => parsed,
+            Err(resp) => return Ok(resp),
+        };
+        let bucket = body.bucket.trim().to_string();
+        let key = body.key.trim().to_string();
+        if bucket.is_empty() || key.is_empty() || body.limit == 0 || body.window_secs <= 0 {
+            return Response::error("invalid rate limit parameters", 400);
+        }
+        self.ensure_sys_tables()?;
+        let sql = self.state.storage().sql();
+        let cutoff = body.now_unix.saturating_sub(body.window_secs);
+        sql.exec(
+            "DELETE FROM rate_limits WHERE bucket = ? AND window_start <= ?",
+            vec![
+                SqlStorageValue::from(bucket.clone()),
+                SqlStorageValue::from(cutoff),
+            ],
+        )?;
+        let rows: Vec<SqlRateLimitRow> = sql
+            .exec(
+                "SELECT count, window_start FROM rate_limits WHERE bucket = ? AND key = ? LIMIT 1",
+                vec![
+                    SqlStorageValue::from(bucket.clone()),
+                    SqlStorageValue::from(key.clone()),
+                ],
+            )?
+            .to_array()?;
+        let limit_i64 = i64::from(body.limit);
+        if let Some(row) = rows.into_iter().next() {
+            if row.window_start.saturating_add(body.window_secs) > body.now_unix {
+                if row.count >= limit_i64 {
+                    let retry_after_secs = row
+                        .window_start
+                        .saturating_add(body.window_secs)
+                        .saturating_sub(body.now_unix)
+                        .max(1);
+                    return Response::from_json(&RateLimitDecision::Limited {
+                        retry_after_secs,
+                    });
+                }
+                sql.exec(
+                    "UPDATE rate_limits SET count = count + 1 WHERE bucket = ? AND key = ?",
+                    vec![
+                        SqlStorageValue::from(bucket),
+                        SqlStorageValue::from(key),
+                    ],
+                )?;
+                return Response::from_json(&RateLimitDecision::Allowed);
+            }
+            sql.exec(
+                "UPDATE rate_limits SET count = 1, window_start = ? WHERE bucket = ? AND key = ?",
+                vec![
+                    SqlStorageValue::from(body.now_unix),
+                    SqlStorageValue::from(bucket),
+                    SqlStorageValue::from(key),
+                ],
+            )?;
+            return Response::from_json(&RateLimitDecision::Allowed);
+        }
+
+        let count_rows: Vec<SqlCountRow> = sql
+            .exec("SELECT COUNT(*) AS count FROM rate_limits", None)?
+            .to_array()?;
+        let current_count = count_rows.first().map_or(0, |row| row.count);
+        if current_count >= MAX_RATE_LIMIT_ENTRIES {
+            let evict = current_count
+                .saturating_sub(MAX_RATE_LIMIT_ENTRIES)
+                .saturating_add(1);
+            sql.exec(
+                "DELETE FROM rate_limits WHERE rowid IN (
+                    SELECT rowid FROM rate_limits
+                    ORDER BY window_start ASC, bucket ASC, key ASC
+                    LIMIT ?
+                )",
+                vec![SqlStorageValue::from(evict)],
+            )?;
+        }
+        sql.exec(
+            "INSERT INTO rate_limits (bucket, key, count, window_start) VALUES (?, ?, 1, ?)",
+            vec![
+                SqlStorageValue::from(bucket),
+                SqlStorageValue::from(key),
+                SqlStorageValue::from(body.now_unix),
+            ],
+        )?;
+        Response::from_json(&RateLimitDecision::Allowed)
     }
 
     async fn handle_auth_create_passkey(&self, req: &mut Request) -> Result<Response> {
@@ -1116,8 +1279,39 @@ impl ArtifactDO {
         let Some(email) = query_param(req, "email")? else {
             return Response::error("missing 'email' query parameter", 400);
         };
+        let allow_delete_last = match query_param(req, "allow_delete_last")?.as_deref() {
+            Some("true") => true,
+            Some("false") | None => false,
+            Some(_) => return Response::error("invalid 'allow_delete_last' query parameter", 400),
+        };
         self.ensure_sys_tables()?;
         let sql = self.state.storage().sql();
+        // Synchronous ownership check + count check + DELETE guarantees atomic lockout protection.
+        let owned_rows: Vec<SqlCountRow> = sql
+            .exec(
+                "SELECT COUNT(*) AS count FROM passkeys WHERE credential_id = ? AND lower(email) = lower(?)",
+                vec![
+                    SqlStorageValue::from(credential_id.clone()),
+                    SqlStorageValue::from(email.clone()),
+                ],
+            )?
+            .to_array()?;
+        if owned_rows.first().map_or(0, |row| row.count) == 0 {
+            return Response::from_json(&json!({ "outcome": DeletePasskeyOutcome::NotFound }));
+        }
+        if !allow_delete_last {
+            let total_rows: Vec<SqlCountRow> = sql
+                .exec(
+                    "SELECT COUNT(*) AS count FROM passkeys WHERE lower(email) = lower(?)",
+                    vec![SqlStorageValue::from(email.clone())],
+                )?
+                .to_array()?;
+            if total_rows.first().map_or(0, |row| row.count) <= 1 {
+                return Response::from_json(
+                    &json!({ "outcome": DeletePasskeyOutcome::LastPasskeyBlocked }),
+                );
+            }
+        }
         let cursor = sql.exec(
             "DELETE FROM passkeys WHERE credential_id = ? AND lower(email) = lower(?)",
             vec![
@@ -1125,7 +1319,12 @@ impl ArtifactDO {
                 SqlStorageValue::from(email),
             ],
         )?;
-        Response::from_json(&json!({ "deleted": cursor.rows_written() > 0 }))
+        let outcome = if cursor.rows_written() > 0 {
+            DeletePasskeyOutcome::Deleted
+        } else {
+            DeletePasskeyOutcome::NotFound
+        };
+        Response::from_json(&json!({ "outcome": outcome }))
     }
 }
 

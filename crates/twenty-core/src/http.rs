@@ -1,6 +1,7 @@
 //! Shared WASM and native `axum::Router` for `twenty`.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -20,7 +21,10 @@ use crate::auth::{
 };
 use crate::crypto::{sign_oauth_csrf, verify_oauth_csrf, OAuthCsrfContext};
 use crate::service::{PasskeyLoginVerifyInput, PasskeyRegisterVerifyInput, Twenty};
-use crate::types::{Error, PublishRequest, ServeResponse, SignedQuery, DEFAULT_MAX_UPLOAD_BYTES};
+use crate::types::{
+    Error, PasskeyDeletionPolicy, PublishRequest, ServeResponse, SignedQuery,
+    DEFAULT_MAX_UPLOAD_BYTES,
+};
 use crate::validate::{AssetPath, Email, Slug};
 
 const FS_MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
@@ -39,10 +43,21 @@ a { display: inline-flex; align-items: center; justify-content: center; min-heig
 const OAUTH_CSRF_TTL_SECS: i64 = 600;
 const OAUTH_MAX_STATE_LEN: usize = 256;
 
+/// Header source trusted to identify the client IP for unauthenticated rate limiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientIpSource {
+    /// Trust only Cloudflare's `CF-Connecting-IP` edge header.
+    #[default]
+    Cloudflare,
+    /// Trust only the rightmost hop of `X-Forwarded-For` appended by the local reverse proxy.
+    XForwardedFor,
+}
+
 #[derive(Clone)]
 pub struct HttpOptions {
     pub max_body_bytes: usize,
     pub magic_link: Option<MagicLinkConfig>,
+    pub client_ip_source: ClientIpSource,
     #[cfg(not(target_arch = "wasm32"))]
     pub mailer: Option<MailSender>,
     #[cfg(target_arch = "wasm32")]
@@ -54,6 +69,7 @@ impl fmt::Debug for HttpOptions {
         f.debug_struct("HttpOptions")
             .field("max_body_bytes", &self.max_body_bytes)
             .field("has_magic_link", &self.magic_link.is_some())
+            .field("client_ip_source", &self.client_ip_source)
             .field("has_mailer", &self.mailer.is_some())
             .finish()
     }
@@ -72,6 +88,7 @@ impl HttpOptions {
         Self {
             max_body_bytes: default_max,
             magic_link: None,
+            client_ip_source: ClientIpSource::default(),
             mailer: None,
         }
     }
@@ -83,9 +100,19 @@ impl HttpOptions {
     }
 
     #[must_use]
+    pub fn with_client_ip_source(mut self, client_ip_source: ClientIpSource) -> Self {
+        self.client_ip_source = client_ip_source;
+        self
+    }
+
+    #[must_use]
     pub fn with_magic_link(mut self, config: MagicLinkConfig) -> Self {
         self.magic_link = Some(config);
         self
+    }
+
+    fn has_magic_link_fallback(&self) -> bool {
+        self.magic_link.is_some() && self.mailer_ref().is_some()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -359,11 +386,29 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status =
             StatusCode::from_u16(self.0.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let retry_after_secs = match &self.0 {
+            Error::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        };
+        let no_store = matches!(&self.0, Error::Conflict(_) | Error::TooManyRequests { .. });
         let message = match self.0 {
             Error::InvalidConfig(_) | Error::Storage(_) => "internal server error".to_string(),
+            Error::TooManyRequests { message, .. } => message,
             other => other.to_string(),
         };
-        (status, Json(ErrorBody { error: message })).into_response()
+        let mut resp = (status, Json(ErrorBody { error: message })).into_response();
+        if let Some(secs) = retry_after_secs {
+            if let Ok(value) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        if no_store {
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+        resp
     }
 }
 
@@ -697,11 +742,16 @@ async fn handle_delete_passkey(
     reject_artifact_host(&state, &headers, &uri)?;
     validate_api_csrf(&headers, &uri)?;
     let header_pairs = collect_headers(&headers);
-    let deleted = run_compat(
-        state
-            .service()
-            .delete_passkey(&header_pairs, &credential_id),
-    )
+    let policy = if state.opts.has_magic_link_fallback() {
+        PasskeyDeletionPolicy::AllowLast
+    } else {
+        PasskeyDeletionPolicy::KeepAtLeastOne
+    };
+    let deleted = run_compat(state.service().delete_passkey_with_policy(
+        &header_pairs,
+        &credential_id,
+        policy,
+    ))
     .await?;
     Ok((
         StatusCode::OK,
@@ -773,7 +823,10 @@ async fn handle_passkey_login_options(
 ) -> Result<impl IntoResponse, ApiError> {
     reject_artifact_host(&state, &headers, &uri)?;
     validate_api_csrf(&headers, &uri)?;
-    let options = run_compat(state.service().passkey_login_options()).await?;
+    let Some(client_ip) = forwarded_for_client_ip(&headers, state.opts.client_ip_source) else {
+        return Err(Error::InvalidInput("missing or invalid client IP header".to_string()).into());
+    };
+    let options = run_compat(state.service().passkey_login_options_for_client(client_ip)).await?;
     Ok((
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -1575,6 +1628,41 @@ fn is_root_host(headers: &HeaderMap, uri: &Uri, root_host: &str) -> bool {
     host.ends_with(".workers.dev")
 }
 
+fn parse_canonical_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+fn forwarded_for_client_ip(headers: &HeaderMap, source: ClientIpSource) -> Option<IpAddr> {
+    match source {
+        ClientIpSource::Cloudflare => cloudflare_client_ip(headers),
+        ClientIpSource::XForwardedFor => x_forwarded_for_client_ip(headers),
+    }
+}
+
+/// Extracts the Cloudflare edge client IP without falling back to any other header.
+fn cloudflare_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let mut cf_headers = headers.get_all("cf-connecting-ip").iter();
+    let first_ip = parse_canonical_ip(cf_headers.next()?.to_str().ok()?)?;
+    for extra in cf_headers {
+        let extra_ip = parse_canonical_ip(extra.to_str().ok()?)?;
+        if extra_ip != first_ip {
+            return None;
+        }
+    }
+    Some(first_ip)
+}
+
+/// Extracts the rightmost trusted proxy hop without trusting left-side spoofed entries.
+fn x_forwarded_for_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    let last_xff = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let rightmost_hop = last_xff.to_str().ok()?.rsplit(',').next()?;
+    parse_canonical_ip(rightmost_hop)
+}
+
 fn collect_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(headers.len());
     for (name, value) in headers {
@@ -2194,6 +2282,171 @@ mod tests {
         assert_eq!(
             local_cookies,
             vec!["twenty_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn cloudflare_client_ip_trusts_only_cf_connecting_ip() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        use axum::http::{HeaderMap, HeaderValue};
+
+        use super::{forwarded_for_client_ip, ClientIpSource};
+
+        let ip = |s: &str| s.parse::<IpAddr>().expect("valid ip");
+
+        // Missing headers return None (never a shared "unknown" bucket).
+        assert_eq!(
+            forwarded_for_client_ip(&HeaderMap::new(), ClientIpSource::Cloudflare),
+            None
+        );
+
+        // CF-Connecting-IP is used and X-Forwarded-For is ignored.
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 198.51.100.2"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            Some(ip("203.0.113.5"))
+        );
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            None
+        );
+
+        // IPv4-mapped IPv6 canonicalizes to IPv4.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("::ffff:203.0.113.5"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)))
+        );
+
+        // Native IPv6 is preserved.
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("2001:db8::1"));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)))
+        );
+
+        // Malformed CF-Connecting-IP fails closed instead of falling back to X-Forwarded-For.
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            None
+        );
+
+        // Comma-separated CF-Connecting-IP fails closed.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("203.0.113.5, 198.51.100.1"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            None
+        );
+
+        // Conflicting duplicate CF-Connecting-IP headers fail closed.
+        let mut h = HeaderMap::new();
+        h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        h.append("cf-connecting-ip", HeaderValue::from_static("198.51.100.1"));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            None
+        );
+
+        // Matching duplicate CF-Connecting-IP headers succeed.
+        let mut h = HeaderMap::new();
+        h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        h.append(
+            "cf-connecting-ip",
+            HeaderValue::from_static("::ffff:203.0.113.5"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::Cloudflare),
+            Some(ip("203.0.113.5"))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn reverse_proxy_client_ip_trusts_only_rightmost_xff() {
+        use std::net::IpAddr;
+
+        use axum::http::{HeaderMap, HeaderValue};
+
+        use super::{forwarded_for_client_ip, ClientIpSource};
+
+        let ip = |s: &str| s.parse::<IpAddr>().expect("valid ip");
+
+        // Missing headers return None (never a shared "unknown" bucket).
+        assert_eq!(
+            forwarded_for_client_ip(&HeaderMap::new(), ClientIpSource::XForwardedFor),
+            None
+        );
+
+        // CF-Connecting-IP is ignored; only the rightmost X-Forwarded-For hop is trusted.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("198.51.100.77"),
+        );
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("spoofed, 10.0.0.1, 203.0.113.9"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::XForwardedFor),
+            Some(ip("203.0.113.9"))
+        );
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.5"));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::XForwardedFor),
+            None
+        );
+
+        // Multiple X-Forwarded-For headers use the last header's rightmost hop.
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, 203.0.113.7"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::XForwardedFor),
+            Some(ip("203.0.113.7"))
+        );
+
+        // Invalid or empty rightmost X-Forwarded-For hop fails closed without walking left.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, invalid"),
+        );
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::XForwardedFor),
+            None
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9, "));
+        assert_eq!(
+            forwarded_for_client_ip(&h, ClientIpSource::XForwardedFor),
+            None
         );
     }
 }

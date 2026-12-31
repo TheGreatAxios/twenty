@@ -1,4 +1,9 @@
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -12,10 +17,11 @@ use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use twenty_core::{
-    build_router, fixed_clock, sign_session_cookie, AssetPath, Email, HttpOptions, InMemoryAssets,
-    InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest, SecretString,
-    ServiceConfig, Slug, Twenty, Visibility, DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS,
-    SESSION_COOKIE_NAME,
+    build_router, fixed_clock, sign_session_cookie, AssetPath, ClientIpSource, Email, HttpOptions,
+    InMemoryAssets, InMemoryState, MagicLinkConfig, MailSender, PublishAsset, PublishRequest,
+    SecretString, ServiceConfig, Slug, StateStore, Twenty, Visibility, WebAuthnChallenge,
+    DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS, MAX_WEBAUTHN_LOGIN_CHALLENGES, PURPOSE_LOGIN,
+    PURPOSE_REGISTER, SESSION_COOKIE_NAME,
 };
 
 const SECRET: &str = "test-signing-secret-at-least-32-bytes";
@@ -59,18 +65,22 @@ fn test_app() -> (axum::Router, Arc<std::sync::atomic::AtomicI64>, SentMail) {
     (build_router(Arc::new(service), opts), now, sent)
 }
 
-async fn send_json(
+async fn send_json_with_headers(
     router: &axum::Router,
     method: Method,
     host: &str,
     path: &str,
     auth: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: Option<JsonValue>,
 ) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
         .header(header::HOST, host);
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
     if let Some(a) = auth {
         if a.starts_with(SESSION_COOKIE_NAME) {
             builder = builder.header(header::COOKIE, a);
@@ -94,6 +104,17 @@ async fn send_json(
         .expect("bytes")
         .to_vec();
     (status, headers, bytes)
+}
+
+async fn send_json(
+    router: &axum::Router,
+    method: Method,
+    host: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<JsonValue>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    send_json_with_headers(router, method, host, path, auth, &[], body).await
 }
 
 fn publish_payload(
@@ -717,12 +738,13 @@ fn build_test_assertion(
 }
 
 async fn fetch_login_challenge(router: &axum::Router, host: &str) -> String {
-    let (status, headers, body) = send_json(
+    let (status, headers, body) = send_json_with_headers(
         router,
         Method::POST,
         host,
         "/api/auth/passkey/login/options",
         None,
+        &[("cf-connecting-ip", "203.0.113.10")],
         None,
     )
     .await;
@@ -1357,8 +1379,8 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Admin deletes own passkey -> /api/me returns mfa_enrolled = false again.
-    let (status, headers, body) = send_json(
+    // Admin cannot delete their final passkey when no magic-link fallback is configured.
+    let (status, _, _) = send_json(
         &router,
         Method::DELETE,
         root_host,
@@ -1367,20 +1389,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        headers
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
-    assert_eq!(
-        serde_json::from_slice::<JsonValue>(&body)
-            .expect("json")
-            .get("deleted")
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(status, StatusCode::CONFLICT);
     let (_, _, body) = send_json(
         &router,
         Method::GET,
@@ -1395,7 +1404,7 @@ async fn passkey_register_login_round_trip_and_security_rejections() {
             .expect("json")
             .get("mfa_enrolled")
             .and_then(JsonValue::as_bool),
-        Some(false)
+        Some(true)
     );
 }
 
@@ -1502,4 +1511,510 @@ async fn passkey_management_rejects_bearer_tokens() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+}
+
+#[tokio::test]
+async fn passkey_login_options_rate_limits_and_rejects_spoofed_xff() {
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let config = ServiceConfig::new("example.com", SecretString::new(SECRET).expect("secret"))
+        .with_root_host("portal.example.com");
+    let service = Twenty::new(
+        config,
+        Arc::new(InMemoryAssets::new()),
+        Arc::new(InMemoryState::new()),
+        clock,
+    )
+    .expect("service");
+    let router = build_router(
+        Arc::new(service),
+        HttpOptions::new().with_client_ip_source(ClientIpSource::XForwardedFor),
+    );
+
+    // Missing IP header fails closed (no shared "unknown" bucket).
+    let (status, _, _) = send_json(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // CF-Connecting-IP is ignored in reverse-proxy mode and cannot supply a client identity.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("cf-connecting-ip", "203.0.113.50")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Malformed rightmost X-Forwarded-For hop fails closed even when CF-Connecting-IP is valid.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "203.0.113.50"),
+            ("x-forwarded-for", "203.0.113.42, not-an-ip"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Rotating both the left-side X-Forwarded-For hop and CF-Connecting-IP cannot evade the
+    // rightmost X-Forwarded-For bucket.
+    for idx in 0..20 {
+        let xff = format!("198.51.100.{idx}, 203.0.113.42");
+        let cf = format!("192.0.2.{idx}");
+        let (status, _, _) = send_json_with_headers(
+            &router,
+            Method::POST,
+            "portal.example.com",
+            "/api/auth/passkey/login/options",
+            None,
+            &[("x-forwarded-for", &xff), ("cf-connecting-ip", &cf)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "request {idx} should succeed");
+    }
+
+    // 21st request with fresh spoofed left hop and CF-Connecting-IP is rate-limited.
+    let (status, headers, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("x-forwarded-for", "192.0.2.99, 203.0.113.42"),
+            ("cf-connecting-ip", "198.51.100.99"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+
+    // IPv4-mapped IPv6 rightmost hop shares the same canonical bucket.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "203.0.113.200"),
+            ("x-forwarded-for", "192.0.2.1, ::ffff:203.0.113.42"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct client IP is unaffected.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.99")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Advancing the clock past the window resets the bucket.
+    now.fetch_add(60, Ordering::Relaxed);
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.42")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_login_options_cloudflare_mode_ignores_xff() {
+    let (_now, clock) = fixed_clock(1_700_000_000);
+    let config = ServiceConfig::new("example.com", SecretString::new(SECRET).expect("secret"))
+        .with_root_host("portal.example.com");
+    let service = Twenty::new(
+        config,
+        Arc::new(InMemoryAssets::new()),
+        Arc::new(InMemoryState::new()),
+        clock,
+    )
+    .expect("service");
+    let router = build_router(
+        Arc::new(service),
+        HttpOptions::new().with_client_ip_source(ClientIpSource::Cloudflare),
+    );
+
+    // Cloudflare mode ignores X-Forwarded-For and fails closed when CF-Connecting-IP is missing.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("x-forwarded-for", "203.0.113.50")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Malformed CF-Connecting-IP fails closed even when X-Forwarded-For is valid.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "not-an-ip"),
+            ("x-forwarded-for", "203.0.113.50"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Rotating X-Forwarded-For cannot evade the trusted CF-Connecting-IP bucket.
+    for idx in 0..20 {
+        let xff = format!("198.51.100.{idx}, 192.0.2.{idx}");
+        let (status, _, _) = send_json_with_headers(
+            &router,
+            Method::POST,
+            "portal.example.com",
+            "/api/auth/passkey/login/options",
+            None,
+            &[
+                ("cf-connecting-ip", "203.0.113.42"),
+                ("x-forwarded-for", &xff),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "request {idx} should succeed");
+    }
+
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[
+            ("cf-connecting-ip", "::ffff:203.0.113.42"),
+            ("x-forwarded-for", "192.0.2.200"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct edge IP is unaffected.
+    let (status, _, _) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "portal.example.com",
+        "/api/auth/passkey/login/options",
+        None,
+        &[("cf-connecting-ip", "203.0.113.99")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_deletion_blocks_last_passkey_without_working_fallback() {
+    async fn register_test_passkey(
+        router: &axum::Router,
+        host: &str,
+        cookie: &str,
+        cred_id: &[u8],
+        seed: u8,
+    ) -> String {
+        let origin = format!("https://{host}");
+        let (status, _, body) = send_json(
+            router,
+            Method::POST,
+            host,
+            "/api/auth/passkey/register/options",
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let challenge = serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("challenge")
+            .and_then(JsonValue::as_str)
+            .expect("challenge")
+            .to_string();
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("key");
+        let client_data = URL_SAFE_NO_PAD.encode(
+            json!({
+                "type": "webauthn.create",
+                "challenge": challenge,
+                "origin": origin,
+            })
+            .to_string(),
+        );
+        let att = build_test_attestation("example.com", 0x45, 0, cred_id, &signing_key);
+        let cred_b64 = URL_SAFE_NO_PAD.encode(cred_id);
+        let (status, _, _) = send_json(
+            router,
+            Method::POST,
+            host,
+            "/api/auth/passkey/register/verify",
+            Some(cookie),
+            Some(json!({
+                "id": cred_b64,
+                "response": { "clientDataJSON": client_data, "attestationObject": att }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        cred_b64
+    }
+
+    let (now, clock) = fixed_clock(1_700_000_000);
+    let secret = SecretString::new(SECRET).expect("secret");
+    let root_host = "portal.example.com";
+    let config = ServiceConfig::new("example.com", secret.clone()).with_root_host(root_host);
+    let service = Arc::new(
+        Twenty::new(
+            config,
+            Arc::new(InMemoryAssets::new()),
+            Arc::new(InMemoryState::new()),
+            clock,
+        )
+        .expect("service")
+        .with_admins(vec![Email::try_from(ADMIN_EMAIL).expect("admin email")]),
+    );
+    let admin_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        sign_session_cookie(
+            &secret,
+            &Email::try_from(ADMIN_EMAIL).expect("admin email"),
+            now.load(Ordering::Relaxed) + 3600,
+        )
+        .expect("cookie")
+    );
+
+    // No magic link and no mailer: must block deleting final passkey.
+    let router_no_fallback = build_router(Arc::clone(&service), HttpOptions::new());
+    let cred1 = register_test_passkey(
+        &router_no_fallback,
+        root_host,
+        &admin_cookie,
+        b"pk-one",
+        0x11,
+    )
+    .await;
+    let cred2 = register_test_passkey(
+        &router_no_fallback,
+        root_host,
+        &admin_cookie,
+        b"pk-two",
+        0x22,
+    )
+    .await;
+
+    // Deleting one of two passkeys succeeds.
+    let (status, _, body) = send_json(
+        &router_no_fallback,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred1}"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // Deleting a nonexistent credential returns deleted=false rather than leaking count via 409.
+    let (status, _, body) = send_json(
+        &router_no_fallback,
+        Method::DELETE,
+        root_host,
+        "/api/auth/passkeys/does-not-exist",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Deleting final passkey with no fallback is blocked (409 Conflict).
+    let (status, _, _) = send_json(
+        &router_no_fallback,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred2}"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // MagicLinkConfig without mailer still has no working email fallback -> 409 Conflict.
+    let opts_no_mailer = HttpOptions::new().with_magic_link(MagicLinkConfig {
+        signing_secret: secret.clone(),
+        base_url: format!("https://{root_host}"),
+        token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+        session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+    });
+    let router_no_mailer = build_router(Arc::clone(&service), opts_no_mailer);
+    let (status, _, _) = send_json(
+        &router_no_mailer,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred2}"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // With MagicLinkConfig AND mailer configured, deleting the final passkey succeeds.
+    let mailer: MailSender = Arc::new(|_, _, _| Box::pin(async { Ok(()) }));
+    let opts_with_fallback = HttpOptions::new()
+        .with_magic_link(MagicLinkConfig {
+            signing_secret: secret,
+            base_url: format!("https://{root_host}"),
+            token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+        })
+        .with_mailer(mailer);
+    let router_with_fallback = build_router(service, opts_with_fallback);
+    let (status, _, body) = send_json(
+        &router_with_fallback,
+        Method::DELETE,
+        root_host,
+        &format!("/api/auth/passkeys/{cred2}"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body)
+            .expect("json")
+            .get("deleted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn webauthn_challenge_quotas_partitioned_by_purpose() {
+    let state = InMemoryState::new();
+    let now = 1_700_000_000;
+
+    // Insert an active registration challenge with an early expiration.
+    let reg = WebAuthnChallenge {
+        challenge: "active-register-challenge".to_string(),
+        email: Some(ADMIN_EMAIL.to_string()),
+        purpose: PURPOSE_REGISTER.to_string(),
+        expires_at: now + 60,
+    };
+    state
+        .put_webauthn_challenge(&reg, now)
+        .await
+        .expect("put reg");
+
+    // Reject unknown purpose and cross-purpose overwrite.
+    let unknown = WebAuthnChallenge {
+        challenge: "bad-purpose".to_string(),
+        email: None,
+        purpose: "other".to_string(),
+        expires_at: now + 300,
+    };
+    assert!(matches!(
+        state.put_webauthn_challenge(&unknown, now).await,
+        Err(twenty_core::Error::InvalidInput(_))
+    ));
+    let collide = WebAuthnChallenge {
+        challenge: "active-register-challenge".to_string(),
+        email: None,
+        purpose: PURPOSE_LOGIN.to_string(),
+        expires_at: now + 300,
+    };
+    assert!(matches!(
+        state.put_webauthn_challenge(&collide, now).await,
+        Err(twenty_core::Error::Conflict(_))
+    ));
+
+    // Flood beyond the login quota with newer expirations.
+    let total_login = MAX_WEBAUTHN_LOGIN_CHALLENGES + 25;
+    for idx in 0..total_login {
+        let ch = WebAuthnChallenge {
+            challenge: format!("login-{idx}"),
+            email: None,
+            purpose: PURPOSE_LOGIN.to_string(),
+            expires_at: now + 300 + i64::try_from(idx).expect("idx"),
+        };
+        state
+            .put_webauthn_challenge(&ch, now)
+            .await
+            .expect("put login");
+    }
+
+    // Oldest login challenge was evicted; newest survives.
+    assert!(state
+        .consume_webauthn_challenge("login-0", PURPOSE_LOGIN, now)
+        .await
+        .expect("consume")
+        .is_none());
+    assert!(state
+        .consume_webauthn_challenge(&format!("login-{}", total_login - 1), PURPOSE_LOGIN, now)
+        .await
+        .expect("consume")
+        .is_some());
+
+    // Registration challenge survived the login flood untouched.
+    let consumed = state
+        .consume_webauthn_challenge("active-register-challenge", PURPOSE_REGISTER, now)
+        .await
+        .expect("consume reg");
+    assert_eq!(consumed, Some(reg));
 }

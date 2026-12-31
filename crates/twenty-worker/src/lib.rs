@@ -15,9 +15,9 @@ use axum::response::Response as AxumResponse;
 use tower_service::Service;
 use twenty_core::{
     build_router, extract_normalized_host, normalize_host, parse_protected_prefixes,
-    path_matches_protected_prefixes, ClockFn, DynAssetStore, DynStateStore, Email, HttpOptions,
-    MagicLinkConfig, SecretString, ServiceConfig, Twenty, DEFAULT_SESSION_TTL_SECS,
-    DEFAULT_TOKEN_TTL_SECS,
+    path_matches_protected_prefixes, ClientIpSource, ClockFn, DynAssetStore, DynStateStore, Email,
+    HttpOptions, MagicLinkConfig, SecretString, ServiceConfig, Twenty,
+    DEFAULT_SESSION_TTL_SECS, DEFAULT_TOKEN_TTL_SECS,
 };
 use worker::{event, Context, Date, Env, Error as WorkerError, HttpRequest, Result};
 
@@ -173,12 +173,14 @@ fn build_worker_router(
         .unwrap_or_else(|| format!("https://{effective_root_host}"));
     let (service, signing_secret) = build_worker_service(env, base_domain, root_host)?;
 
-    let mut opts = HttpOptions::new().with_magic_link(MagicLinkConfig {
-        signing_secret,
-        base_url,
-        token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
-        session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
-    });
+    let mut opts = HttpOptions::new()
+        .with_client_ip_source(ClientIpSource::Cloudflare)
+        .with_magic_link(MagicLinkConfig {
+            signing_secret,
+            base_url,
+            token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+        });
 
     if let Some(mailer_url) = read_optional_var(env, ENV_MAILER_URL) {
         let mailer_token = read_secret_or_var(env, ENV_MAILER_TOKEN)?;

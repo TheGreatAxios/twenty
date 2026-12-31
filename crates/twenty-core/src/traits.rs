@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::types::{
-    Artifact, Error, MemberRecord, OAuthCodeRecord, PasskeyRecord, TokenRecord, WebAuthnChallenge,
+    Artifact, DeletePasskeyOutcome, Error, MemberRecord, OAuthCodeRecord, PasskeyDeletionPolicy,
+    PasskeyRecord, RateLimitDecision, TokenRecord, WebAuthnChallenge,
 };
 use crate::validate::{BlobKey, Email, Slug};
 
@@ -70,11 +71,45 @@ pub trait StateStore {
         credential_id: &str,
         sign_count: u32,
     ) -> Result<bool, Error>;
+    /// Atomically deletes a passkey according to the account's fallback-login policy.
+    async fn delete_passkey_for_email_with_policy(
+        &self,
+        credential_id: &str,
+        email: &str,
+        policy: PasskeyDeletionPolicy,
+    ) -> Result<DeletePasskeyOutcome, Error>;
+
+    /// Deletes a passkey while preventing removal of an account's final passkey.
     async fn delete_passkey_for_email(
         &self,
         credential_id: &str,
         email: &str,
-    ) -> Result<bool, Error>;
+    ) -> Result<bool, Error> {
+        match self
+            .delete_passkey_for_email_with_policy(
+                credential_id,
+                email,
+                PasskeyDeletionPolicy::KeepAtLeastOne,
+            )
+            .await?
+        {
+            DeletePasskeyOutcome::Deleted => Ok(true),
+            DeletePasskeyOutcome::NotFound => Ok(false),
+            DeletePasskeyOutcome::LastPasskeyBlocked => Err(Error::Conflict(
+                "cannot delete the last passkey without a fallback login method".to_string(),
+            )),
+        }
+    }
+
+    /// Atomically checks and increments a fixed-window rate-limit bucket.
+    async fn check_rate_limit(
+        &self,
+        bucket: &str,
+        key: &str,
+        limit: u32,
+        window_secs: i64,
+        now_unix: i64,
+    ) -> Result<RateLimitDecision, Error>;
 
     async fn kv_get(&self, slug: &str, key: &str) -> Result<Option<JsonValue>, Error>;
     async fn kv_set(&self, slug: &str, key: &str, value: &JsonValue) -> Result<(), Error>;
